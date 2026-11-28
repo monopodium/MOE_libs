@@ -9,8 +9,8 @@
 
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/layout/ep/epa.cuh>
-#include <deep_ep/layout/ep/epa_out.cuh>
 #include <deep_ep/layout/ep/epa_seg.cuh>
+#include <deep_ep/layout/ep/epa_ttp.cuh>
 #include <deep_ep/layout/ep/token.cuh>
 #include <deep_ep/layout/ep/workspace.cuh>
 #include <deep_ep/layout/ep/eplb.cuh>
@@ -32,41 +32,41 @@ class EPBuffer: public BufferBase {
     // EPArena: device table of every NVLink peer's EP buffer base (for tier-3 pulls)
     mutable void** epa_peer_buffers = nullptr;
 
-    // Paged expanded output (layout/ep/epa_out.cuh), allocated at the first paged dispatch:
-    // the arena whose data region is recv_x, its meta block, and y / weights with the same rows
-    mutable int epa_out_p = 0, epa_out_pages = 0;
-    mutable int epa_out_keys = 0;          // pages are keyed by local expert (expanded) or by source rank (normal)
-    mutable bool epa_out_normal = false;   // paged normal layout: combine reads y through recv_src_metadata[:, 2]
-    mutable int* epa_out_meta = nullptr;
-    mutable void* epa_out_arena = nullptr;
-    mutable torch::Tensor epa_out_x, epa_out_y, epa_out_w;
 
-    // EPArena segment: header at buffer + bytes - region, rows right after it. (Re)initialised
-    // when C changes; call epa_seg_init on every rank and barrier before the first dispatch.
-    int* epa_seg_setup(const int& rows, const int64_t& row_bytes) const {
-        const int64_t region = math::align<int64_t>(layout::EPASeg::kHeaderBytes + int64_t(rows) * row_bytes, 2 << 20);
+    // EPArena segment (epa/segment.cuh): header, `rows` / P pages of P rows, then the page tables,
+    // at the tail of the EP buffer. (Re)initialised when its shape changes; call epa_seg_init on
+    // every rank and barrier before the first dispatch (peers read each other's headers).
+    int* epa_seg_setup(const int& rows, const int64_t& row_bytes, const int& page_rows, const int& num_keys) const {
+        EP_HOST_ASSERT(page_rows > 0 and rows > 0 and rows % page_rows == 0 and num_keys > 0 and
+                       "EP_EPA_SEG_ROWS: rows must be a positive multiple of the page rows");
+        const int pages = rows / page_rows, R = context->num_nvl_ranks;
+        EP_HOST_ASSERT(pages < (1 << layout::EPASeg::kOwnerShift) and R < 1024);
+        const int tiles = R * pages;   // logical tiles that can be placed: own pages + every peer's
+        const int64_t page_bytes = static_cast<int64_t>(page_rows) * row_bytes;
+        const int64_t region = layout::EPASeg::region_bytes(pages, page_bytes, tiles, num_keys);
         EP_HOST_ASSERT(region < num_buffer_bytes and "EP_EPA_SEG_ROWS: the EP buffer has no room for the segment (set EP_EPA_SEG_BYTES)");
         int* hd = reinterpret_cast<int*>(math::advance_ptr(context->buffer, num_buffer_bytes - region));
-        if (epa_seg_rows != rows or epa_seg_row_bytes != row_bytes) {
-            std::vector<int> h(layout::EPASeg::kHeaderBytes / 4, 0);
-            h[0] = rows;
+        if (epa_seg_rows != rows or epa_seg_row_bytes != row_bytes or epa_seg_page_rows != page_rows or epa_seg_keys != num_keys) {
+            auto h = layout::EPASeg::header_image(pages, page_rows, tiles, num_keys, page_bytes);
             auto* bases = reinterpret_cast<unsigned long long*>(reinterpret_cast<char*>(h.data()) + 512);
-            for (int r = 0; r < context->num_nvl_ranks; ++ r)
+            for (int r = 0; r < R; ++ r)
                 bases[r] = reinterpret_cast<unsigned long long>(context->get_sym_ptr(
                     math::advance_ptr(context->buffer, num_buffer_bytes - region + layout::EPASeg::kHeaderBytes), r));
             CUDA_RUNTIME_CHECK(cudaMemcpy(hd, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+            const auto t = layout::EPASeg::tables_image(pages, tiles, num_keys);
+            CUDA_RUNTIME_CHECK(cudaMemcpy(math::advance_ptr(hd, layout::EPASeg::kHeaderBytes + pages * page_bytes),
+                                          t.data(), t.size() * 4, cudaMemcpyHostToDevice));
             epa_seg_hd = hd, epa_seg_rows = rows, epa_seg_row_bytes = row_bytes;
+            epa_seg_page_rows = page_rows, epa_seg_keys = num_keys;
         }
         return hd;
     }
-    // Peer spill (EP_EPA_SPILL=1, shared pool): every NVLink peer's allocation (workspace + EP buffer)
-    // mapped again into one VA range at a fixed stride, so recv_x / y are one view over all GPUs' pages
-    mutable void* epa_window = nullptr;
-    // EPArena segment (EP_EPA_SEG_ROWS): header + rows at the tail of the EP buffer
+    // EPArena segment (EP_EPA_SEG_ROWS): header, pages and page tables at the tail of the EP buffer
     mutable int* epa_seg_hd = nullptr;
-    mutable int epa_seg_rows = 0;
+    // EPArena two-table pool (layout/ep/epa_ttp.cuh): the device context, after ttp_attach
+    mutable void* ttp_ctx = nullptr;
+    mutable int epa_seg_rows = 0, epa_seg_page_rows = 0, epa_seg_keys = 0;
     mutable int64_t epa_seg_row_bytes = 0;
-    mutable int64_t epa_window_stride = 0, epa_window_map_bytes = 0;
 
     // Host workspace
     void *host_workspace, *mapped_host_workspace;
@@ -158,14 +158,6 @@ public:
         // Destroy load-balance storage
         lb_storage = torch::Tensor();
 
-        // Paged expanded output
-        epa_out_x = epa_out_y = epa_out_w = torch::Tensor();
-        if (epa_out_meta != nullptr) {
-            CUDA_RUNTIME_CHECK(cudaFree(epa_out_meta));
-            CUDA_RUNTIME_CHECK(cudaFree(epa_out_arena));
-            epa_out_meta = nullptr, epa_out_arena = nullptr;
-        }
-
         // Cannot use anymore
         destroyed = true;
     }
@@ -239,8 +231,8 @@ public:
     //   EP_EPA_ARENA_PAGES  pages in each rank's arena
     static std::pair<int, int> get_epa_config(const int& num_scaleout_ranks, const bool& is_scaleup_nvlink) {
         if (const int P = get_env<int>("EP_EPA_ARENA_P", 0); P > 0 and num_scaleout_ranks == 1 and is_scaleup_nvlink) {
-            // Shared pool (EP_EPA_SHARED_A pages in zone A, EP_EPA_SHARED_B in zone B; EP_EPA_ARENA_P =
-            // EP_EPA_OUT_P - 1): receive, recv_x and y pages in one page space, see layout/ep/epa.cuh
+            // Shared pool (EP_EPA_SHARED_A pages in zone A, EP_EPA_SHARED_B in zone B): the receive
+            // pages in two zones of one page space, see layout/ep/epa.cuh
             if (const int na = get_env<int>("EP_EPA_SHARED_A", 0); na > 0)
                 return {-(P + 1), -((na << 16) | get_env<int>("EP_EPA_SHARED_B", 0))};
             return {-(P + 1), get_env<int>("EP_EPA_ARENA_PAGES", 0)};
@@ -655,106 +647,14 @@ public:
             }
         }
 
-        // Paged output: EP_EPA_OUT_P rows per page, EP_EPA_OUT_PAGES pages. Expanded layout: pages per
-        // local expert; normal layout: pages per source rank (kernels get -P)
-        const int out_p = get_env<int>("EP_EPA_OUT_P", 0);
-        const bool shared_pool = layout::EPALayout::is_shared(epa_cap, epa_pool);
-        const int out_pages = out_p <= 0 ? 0 : shared_pool ?
-            layout::EPALayout::zone_a(epa_pool) + layout::EPALayout::zone_b(epa_pool) : get_env<int>("EP_EPA_OUT_PAGES", 0);
-        if (out_p > 0) {
-            EP_HOST_ASSERT(context->num_scaleout_ranks == 1 and "paged output needs the direct path");
-            EP_HOST_ASSERT(not cached_mode and not do_zero_padding and not sf.has_value() and x.element_size() == 2);
-            EP_HOST_ASSERT(out_pages > 0);
-            if (epa_out_meta == nullptr) {
-                const int L = do_expand ? num_local_experts : context->num_ranks;
-                epa_out_keys = L, epa_out_normal = not do_expand;
-                const int64_t page_bytes = static_cast<int64_t>(out_p) * hidden * x.element_size();
-                if (shared_pool) {
-                    // Shared pool: recv_x and y pages come from the EP buffer's page space (zones A and B)
-                    const auto epa = layout::EPALayout(
-                        get_dispatch_token_layout(hidden, x.element_size(), num_sf_packs, num_topk).get_num_bytes<false, int64_t>(),
-                        context->num_ranks, num_max_tokens_per_rank, epa_cap, epa_pool, epa_tables, static_cast<int64_t>(hidden) * x.element_size());
-                    if (epa.page_bytes() != page_bytes)
-                        printf("shared pool page mismatch: layout %lld (rows %d, token %lld, row %lld, shared %d) vs out %lld\n",
-                               (long long) epa.page_bytes(), epa.rows_per_page, (long long) epa.token_bytes, (long long) epa.row_bytes,
-                               (int) epa.shared, (long long) page_bytes);
-                    EP_HOST_ASSERT(epa.page_bytes() == page_bytes and "shared pool: EP_EPA_ARENA_P must be EP_EPA_OUT_P - 1");
-                } else {
-                    CUDA_RUNTIME_CHECK(cudaMalloc(&epa_out_arena, epa::Arena::bytes_for(out_pages, page_bytes)));
-                    const auto img = epa::Arena::host_init_image(out_pages);
-                    CUDA_RUNTIME_CHECK(cudaMemcpy(epa_out_arena, img.data(), img.size(), cudaMemcpyHostToDevice));
-                }
-                const auto n_ints = layout::EPAOutLayout::num_meta_ints(L, out_pages);
-                CUDA_RUNTIME_CHECK(cudaMalloc(&epa_out_meta, n_ints * sizeof(int)));
-                CUDA_RUNTIME_CHECK(cudaMemset(epa_out_meta, 0, n_ints * sizeof(int)));
-                const auto out = layout::EPAOutLayout{epa_out_meta, L, out_pages, out_p};
-                CUDA_RUNTIME_CHECK(cudaMemset(out.tile_expert(), 0xff, out_pages * sizeof(int)));
-                int64_t rows = static_cast<int64_t>(out_pages) * out_p;
-                if (shared_pool) {
-                    // One view of the page space for both: a tile's recv_x page and y page differ
-                    void* view = context->buffer;
-                    if (get_env<int>("EP_EPA_SPILL", 0) > 0) {
-                        // Peer spill: the view spans every GPU's buffer (page ids global: gpu * pps + local)
-                        const int R = context->num_nvl_ranks;
-                        const int64_t buf_off = static_cast<char*>(context->buffer) - static_cast<char*>(context->workspace);
-                        if (epa_window == nullptr) {
-                            epa_window_map_bytes = math::align<int64_t>(buf_off + num_buffer_bytes, kNumAllocationAlignmentBytes);
-                            const int64_t unit = std::lcm<int64_t>(kNumAllocationAlignmentBytes, page_bytes);
-                            epa_window_stride = math::align<int64_t>(epa_window_map_bytes, unit);
-                            int dev = 0;
-                            CUDA_RUNTIME_CHECK(cudaGetDevice(&dev));
-                            CUdeviceptr w;
-                            CUDA_DRIVER_CHECK(lazy_cuMemAddressReserve(&w, R * epa_window_stride, kNumAllocationAlignmentBytes, 0, 0));
-                            for (int r = 0; r < R; ++ r) {
-                                CUmemGenericAllocationHandle h;
-                                CUDA_DRIVER_CHECK(lazy_cuMemRetainAllocationHandle(&h, context->get_sym_ptr(context->workspace, r)));
-                                CUDA_DRIVER_CHECK(lazy_cuMemMap(w + r * epa_window_stride, epa_window_map_bytes, 0, h, 0));
-                                CUDA_DRIVER_CHECK(lazy_cuMemRelease(h));
-                                CUmemAccessDesc desc = {};
-                                desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE, desc.location.id = dev;
-                                desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                                CUDA_DRIVER_CHECK(lazy_cuMemSetAccess(w + r * epa_window_stride, epa_window_map_bytes, &desc, 1));
-                            }
-                            epa_window = reinterpret_cast<void*>(w);
-                            // The window must alias every GPU's buffer: compare its tables (tail) bytes
-                            std::vector<uint8_t> a(4096), b(4096);
-                            for (int r = 0; r < R; ++ r) {
-                                const int64_t off = num_buffer_bytes - 4096;
-                                bool same = false;
-                                for (int tries = 0; tries < 5 and not same; ++ tries) {   // a peer may be writing its tables
-                                    CUDA_RUNTIME_CHECK(cudaMemcpy(a.data(), math::advance_ptr(context->get_sym_ptr(context->buffer, r), off), 4096, cudaMemcpyDeviceToHost));
-                                    CUDA_RUNTIME_CHECK(cudaMemcpy(b.data(), math::advance_ptr(epa_window, r * epa_window_stride + buf_off + off), 4096, cudaMemcpyDeviceToHost));
-                                    same = a == b;
-                                }
-                                EP_HOST_ASSERT(same and "peer spill: window does not alias the peer buffer");
-                            }
-                        }
-                        const int pps = static_cast<int>(epa_window_stride / page_bytes);
-                        const int me = context->nvl_rank_idx;
-                        const int hdr[2] = {me * pps, pps};
-                        CUDA_RUNTIME_CHECK(cudaMemcpy(epa_out_meta + 12, hdr, sizeof(hdr), cudaMemcpyHostToDevice));
-                        view = math::advance_ptr(epa_window, buf_off);
-                        rows = static_cast<int64_t>(R) * pps * out_p;
-                    }
-                    // target_device: the window's first bytes are GPU 0's, so the device is not inferred
-                    epa_out_x = torch::for_blob(view, {rows, hidden}).options(x.options()).target_device(x.device()).make_tensor();
-                    epa_out_y = epa_out_x;
-                } else {
-                    epa_out_x = torch::from_blob(math::advance_ptr(epa_out_arena, epa::Arena::meta_bytes(out_pages)),
-                                                 {rows, hidden}, x.options());
-                    epa_out_y = torch::empty({rows, hidden}, x.options());
-                }
-                epa_out_w = torch::empty({rows}, torch::TensorOptions(torch::kCUDA).dtype(torch::kFloat));
-                epa_out_p = out_p, epa_out_pages = out_pages;
-            }
-            EP_HOST_ASSERT(epa_out_p == out_p and epa_out_pages == out_pages and epa_out_normal == not do_expand);
-        }
-
         // EPArena segment (EP_EPA_SEG_ROWS rows, expanded layout, no CPU sync)
         int* seg_hd = nullptr;
         if (const int seg_rows = get_env<int>("EP_EPA_SEG_ROWS", 0);
-            seg_rows > 0 and do_expand and not cached_mode and not do_cpu_sync and out_p <= 0) {
-            seg_hd = epa_seg_setup(seg_rows, static_cast<int64_t>(hidden) * x.element_size());
+            seg_rows > 0 and do_expand and not cached_mode and not do_cpu_sync) {
+            // Pages of `expert_alignment` rows: each logical tile belongs to one expert
+            EP_HOST_ASSERT(context->num_scaleout_ranks == 1 and not do_zero_padding and not sf.has_value() and
+                           "EP_EPA_SEG_ROWS: direct path, BF16, no zero padding");
+            seg_hd = epa_seg_setup(seg_rows, static_cast<int64_t>(hidden) * x.element_size(), expert_alignment, num_local_experts);
             const int64_t seg_off = reinterpret_cast<char*>(seg_hd) - static_cast<char*>(context->buffer);
             EP_HOST_ASSERT(seg_off >= get_dispatch_buffer_size(num_max_tokens_per_rank, hidden, num_sf_packs, num_topk, x.element_size(),
                                                                context->num_scaleout_ranks, context->num_scaleup_ranks, context->is_scaleup_nvlink) and
@@ -762,6 +662,16 @@ public:
                                                               context->num_scaleup_ranks, context->is_scaleup_nvlink, allow_multiple_reduction) and
                            "EP_EPA_SEG_ROWS: the segment overlaps dispatch / combine data");
         }
+
+        // EPArena two-table pool (EP_TTP=1, after ttp_attach): this call's placement runs in the
+        // dispatch notify block, received rows go through recv_x's tile map
+        int* ttp_ptr = nullptr;
+        if (ttp_ctx != nullptr and get_env<int>("EP_TTP", 0) > 0 and do_expand and not cached_mode and not do_cpu_sync) {
+            EP_HOST_ASSERT(seg_hd == nullptr and context->num_scaleout_ranks == 1 and not do_zero_padding and not sf.has_value() and
+                           expert_alignment == 128 and "EP_TTP: direct path, BF16, no zero padding, 128-row tiles");
+            ttp_ptr = static_cast<int*>(ttp_ctx);
+        }
+        int* epa_ptr = ttp_ptr != nullptr ? ttp_ptr : seg_hd;
 
         // Check buffer size
         EP_HOST_ASSERT(get_dispatch_buffer_size(
@@ -804,7 +714,7 @@ public:
                         cached_mode, do_cpu_sync,
                         comm_stream,
                         epa_cap, epa_pool, epa_tables,
-                        do_expand ? out_p : -out_p, out_pages, seg_hd != nullptr ? seg_hd : epa_out_meta, epa_out_arena);
+                        epa_ptr);
 
         // For tensor recording
         tensor_list_t tensors_to_record = {
@@ -895,12 +805,18 @@ public:
                 // the worst case; y is leased into the same rows; rows beyond C are borrowed
                 num_expanded_worst = num_expanded_tokens;
                 if (seg_hd != nullptr) num_expanded_tokens = epa_seg_rows;
+                // two-table pool: recv_x is the whole pool viewed as rows (row i of grid tile c is c * 128 + i)
+                if (ttp_ptr != nullptr) num_expanded_tokens = num_buffer_bytes / (static_cast<int64_t>(hidden) * x.element_size());
             }
 
             // Allocate received tensors
             // `recv_src_metadata` includes source token indices and buffer slot indices
             const auto num_allocated_tokens = do_expand ? num_expanded_tokens : num_recv_tokens;
-            auto recv_x = out_p > 0 ? epa_out_x : seg_hd != nullptr ?
+            // EPArena segment: recv_x is the segment's pages (C rows); logical row r is at
+            // EPASeg::row(r), so consumers read it through the page table (or a GEMM's page map)
+            auto recv_x = ttp_ptr != nullptr ?
+                torch::for_blob(context->buffer, {num_allocated_tokens, hidden}).options(x.options()).target_device(x.device()).make_tensor() :
+                seg_hd != nullptr ?
                 torch::for_blob(math::advance_ptr(seg_hd, layout::EPASeg::kHeaderBytes), {num_allocated_tokens, hidden})
                     .options(x.options()).target_device(x.device()).make_tensor() :
                 torch::empty({num_allocated_tokens, hidden}, x.options());
@@ -934,8 +850,8 @@ public:
                 recv_topk_idx_ptr = recv_topk_idx->data_ptr<topk_idx_t>();
             }
             if (topk_weights.has_value()) {
-                recv_topk_weights = out_p > 0 and do_expand ? epa_out_w : do_expand ?
-                    torch::empty({seg_hd != nullptr ? num_expanded_worst : num_allocated_tokens}, topk_weights->options()) :
+                recv_topk_weights = do_expand ?
+                    torch::empty({(seg_hd != nullptr or ttp_ptr != nullptr) ? num_expanded_worst : num_allocated_tokens}, topk_weights->options()) :
                     torch::empty({num_allocated_tokens, num_topk}, topk_weights->options());
                 recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
             }
@@ -974,7 +890,7 @@ public:
                                           do_zero_padding,
                                           stream,
                                           epa_cap, epa_pool, epa_tables, epa_peer_buffers,
-                                          do_expand ? out_p : -out_p, out_pages, seg_hd != nullptr ? seg_hd : epa_out_meta);
+                                          epa_ptr);
 
             auto result = pybind11::make_tuple(
                 recv_x, recv_sf,
@@ -1039,7 +955,7 @@ public:
             const bool& use_expanded_layout_in,
             const bool& defer_epilogue,
             const std::optional<torch::Tensor>& out) const {
-        const bool use_expanded_layout = use_expanded_layout_in or (epa_out_p > 0 and epa_out_normal);
+        const bool use_expanded_layout = use_expanded_layout_in;
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
         EP_HOST_ASSERT((num_sms > 1 or context->num_scaleout_ranks == 1 or context->num_scaleup_ranks == 1) and
@@ -1153,7 +1069,8 @@ public:
             use_expanded_layout, allow_multiple_reduction,
             comm_stream
             // EPArena segment: x is the segment's rows (y leased into recv_x): rows >= C are borrowed
-            , (epa_seg_hd != nullptr and x.data_ptr() == math::advance_ptr(epa_seg_hd, layout::EPASeg::kHeaderBytes)) ? epa_seg_hd : nullptr);
+            , (ttp_ctx != nullptr and x.data_ptr() == context->buffer) ? static_cast<int*>(ttp_ctx) :
+              (epa_seg_hd != nullptr and x.data_ptr() == math::advance_ptr(epa_seg_hd, layout::EPASeg::kHeaderBytes)) ? epa_seg_hd : nullptr);
 
         // For tensor recording
         tensor_list_t tensors_to_record = {
@@ -1324,33 +1241,64 @@ public:
     // EPArena (arena mode), for measurement: this rank's per-destination take state of the
     // last dispatch, which outlives the call (`taken` and `avail` are cleared at its end):
     // rows [have, got, pred]; pages held on destination d = pred > have ? have + got : pred
-    // Paged expanded output, for the expert and for measurement:
-    // (y, recv_x, P, pages, stats [held, failed takes, dropped rows, max held]); tile_expert via epa_out_tile_expert
-    pybind11::tuple epa_out_state() const {
-        EP_HOST_ASSERT(epa_out_meta != nullptr and "no paged dispatch yet");
-        const auto opts = torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA);
-        return pybind11::make_tuple(epa_out_y, epa_out_x, epa_out_p, epa_out_pages,
-                                    torch::from_blob(epa_out_meta, {16}, opts));
+    // EPArena segment: initialise the header and page tables for C rows of row_bytes in pages of
+    // page_rows rows (= the dispatch's expert_alignment) for num_local_experts experts
+    // (call on every rank, then barrier)
+    // EPArena two-table pool: the pool is this buffer (pages from its base); ctl is the pool's control
+    // region (epa::ttp, made by the epa_ttp extension over this buffer); out: int32 [8] on this GPU
+    void ttp_attach(const int64_t& ctl, const int& recv_x, const int& y, const int& y_b, const int& ep,
+                    const int& local_tiles, const int& donate_pages, const int& margin, const torch::Tensor& out,
+                    const std::optional<torch::Tensor>& pre = std::nullopt, const std::optional<torch::Tensor>& post = std::nullopt,
+                    const std::optional<torch::Tensor>& tiles = std::nullopt) const {
+        EP_HOST_ASSERT(out.is_cuda() and out.scalar_type() == torch::kInt and out.numel() >= 8);
+        layout::EPATTP h{};
+        h.magic = layout::EPATTP::kMagic;
+        h.recv_x = recv_x, h.y = y, h.y_b = y_b, h.ep = ep;
+        h.local_tiles = local_tiles, h.donate_pages = donate_pages, h.margin = margin;
+        h.pool = ::epa::ttp::Pool{static_cast<char*>(context->buffer), reinterpret_cast<char*>(ctl)};
+        h.out = out.data_ptr<int>();
+        // programs the notify warp runs before begin_epoch (pre) and after the borrow (post): epa::ttp::rt::run_program
+        const auto iptr = [](const std::optional<torch::Tensor>& t) -> const int* {
+            if (not t.has_value()) return nullptr;
+            EP_HOST_ASSERT(t->is_cuda() and t->scalar_type() == torch::kInt and t->is_contiguous());
+            return t->data_ptr<int>();
+        };
+        h.pre_prog = iptr(pre), h.post_prog = iptr(post), h.tiles = iptr(tiles);
+        if (ttp_ctx == nullptr)
+            CUDA_RUNTIME_CHECK(cudaMalloc(&ttp_ctx, sizeof(h)));
+        CUDA_RUNTIME_CHECK(cudaMemcpy(ttp_ctx, &h, sizeof(h), cudaMemcpyHostToDevice));
+    }
+    int64_t ttp_buffer_ptr() const { return reinterpret_cast<int64_t>(context->buffer); }
+    int64_t ttp_buffer_bytes() const { return num_buffer_bytes; }
+    std::vector<int64_t> ttp_peer_pages() const {
+        std::vector<int64_t> r(context->num_nvl_ranks);
+        for (int i = 0; i < context->num_nvl_ranks; ++ i)
+            r[i] = reinterpret_cast<int64_t>(context->get_sym_ptr(context->buffer, i));
+        return r;
     }
 
-    // Dense valid-tile list of the last paged dispatch: [count, page of tile 0, page of tile 1, ...]
-    torch::Tensor epa_out_tiles(const int& num_local_experts) const {
-        EP_HOST_ASSERT(epa_out_meta != nullptr and "no paged dispatch yet");
-        const auto out = layout::EPAOutLayout{epa_out_meta, epa_out_keys, epa_out_pages, epa_out_p};
-        return torch::from_blob(out.tiles(), {2 * (epa_out_pages + 1)}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
+    void epa_seg_init(const int& rows, const int64_t& row_bytes, const int& page_rows, const int& num_local_experts) const {
+        epa_seg_setup(rows, row_bytes, page_rows, num_local_experts);
+        CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
     }
-
-    // EPArena segment: initialise the header of C rows of row_bytes (call on every rank, then barrier)
-    void epa_seg_init(const int& rows, const int64_t& row_bytes) const { epa_seg_setup(rows, row_bytes); CUDA_RUNTIME_CHECK(cudaDeviceSynchronize()); }
-    // The header as int32 [1024] (chunks at [16 + 4j], segment row addresses as int64 at [128 + 2r])
+    // The header as int32 [1024] (layout in epa/segment.cuh)
     torch::Tensor epa_seg_header() const {
         EP_HOST_ASSERT(epa_seg_hd != nullptr and "no EPArena segment yet");
         return torch::from_blob(epa_seg_hd, {layout::EPASeg::kHeaderBytes / 4}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
     }
-    torch::Tensor epa_out_tile_expert(const int& num_local_experts) const {
-        EP_HOST_ASSERT(epa_out_meta != nullptr and "no paged dispatch yet");
-        const auto out = layout::EPAOutLayout{epa_out_meta, epa_out_keys, epa_out_pages, epa_out_p};
-        return torch::from_blob(out.tile_expert(), {epa_out_pages}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
+    // The page tables as one int32 tensor: tile_page [T], held [L], etable [L * N], free_list [N]
+    torch::Tensor epa_seg_tables() const {
+        EP_HOST_ASSERT(epa_seg_hd != nullptr and "no EPArena segment yet");
+        const int pages = epa_seg_rows / epa_seg_page_rows, tiles = context->num_nvl_ranks * pages;
+        auto* tables = math::advance_ptr(epa_seg_hd, layout::EPASeg::kHeaderBytes + pages * epa_seg_page_rows * epa_seg_row_bytes);
+        return torch::from_blob(tables, {layout::EPASeg::tables_bytes(pages, tiles, epa_seg_keys) / 4},
+                                torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
+    }
+    // Bytes the segment takes at the tail of the EP buffer (for EP_EPA_SEG_BYTES)
+    static int64_t epa_seg_bytes(const int& rows, const int64_t& row_bytes, const int& page_rows, const int& num_local_experts,
+                                 const int& num_ranks) {
+        const int pages = rows / page_rows;
+        return layout::EPASeg::region_bytes(pages, page_rows * row_bytes, static_cast<int64_t>(num_ranks) * pages, num_local_experts);
     }
 
     // EPArena (arena mode): receive pages this rank holds for each source rank (sticky, receiver-managed)
@@ -1384,15 +1332,20 @@ static void register_apis(pybind11::module_& m) {
         .def("dispatch", &EPBuffer::dispatch)
         .def("combine", &EPBuffer::combine)
         .def("epa_take_state", &EPBuffer::epa_take_state)
-        .def("epa_out_state", &EPBuffer::epa_out_state)
-        .def("epa_out_tile_expert", &EPBuffer::epa_out_tile_expert)
         .def("epa_seg_init", &EPBuffer::epa_seg_init)
+        .def("ttp_attach", &EPBuffer::ttp_attach, py::arg("ctl"), py::arg("recv_x"), py::arg("y"), py::arg("y_b"), py::arg("ep"),
+             py::arg("local_tiles"), py::arg("donate_pages"), py::arg("margin"), py::arg("out"),
+             py::arg("pre") = std::nullopt, py::arg("post") = std::nullopt, py::arg("tiles") = std::nullopt)
+        .def("ttp_buffer_ptr", &EPBuffer::ttp_buffer_ptr)
+        .def("ttp_buffer_bytes", &EPBuffer::ttp_buffer_bytes)
+        .def("ttp_peer_pages", &EPBuffer::ttp_peer_pages)
         .def("epa_seg_header", &EPBuffer::epa_seg_header)
-        .def("epa_out_tiles", &EPBuffer::epa_out_tiles)
+        .def("epa_seg_tables", &EPBuffer::epa_seg_tables)
         .def("epa_recv_held", &EPBuffer::epa_recv_held)
         .def("lb_prefetch_weights", &EPBuffer::lb_prefetch_weights)
         .def("lb_reduce_grads", &EPBuffer::lb_reduce_grads);
     m.def("calculate_ep_buffer_size", &EPBuffer::calculate_buffer_size);
+    m.def("epa_seg_bytes", &EPBuffer::epa_seg_bytes);
     m.def("get_ep_buffer_alignment", [=]() {
         return kNumAllocationAlignmentBytes;
     });

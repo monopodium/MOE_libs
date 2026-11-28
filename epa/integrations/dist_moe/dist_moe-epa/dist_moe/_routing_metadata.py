@@ -7,6 +7,8 @@
 """Device-side routing metadata generation for distributed MoE."""
 
 import dataclasses
+import math
+from typing import Callable
 
 import torch
 import torch.distributed as dist
@@ -159,6 +161,36 @@ def _routing_ptrs_size(
     max_unpadded = world_size * num_tokens * min(topk, num_local_experts)
     max_padded = max_unpadded + num_local_experts * (m_multiple_of - 1)
     return ((max_padded + m_multiple_of - 1) // m_multiple_of) * m_multiple_of
+
+
+def routing_workspace_bytes(
+    *,
+    world_size: int,
+    num_tokens: int,
+    topk: int,
+    num_experts: int,
+    max_num_recv_tokens: int | None,
+    m_multiple_of: int | None = None,
+    align: int = 256,
+) -> tuple[int, int]:
+    """Bytes of (kept, per-call) tensors dist_dispatch_routing asks its ``alloc`` for (training,
+    m_multiple_of None): kept = the pointer tables and expert counts the backward reads; per call =
+    the per-rank scratch. An upper bound: tensors are counted with ``align`` padding each."""
+    E_l = num_experts // world_size
+    block_size_t = max(1, 256 // triton.next_power_of_2(topk))
+    max_workers = 512 // world_size
+    nw = max(1, min(max_workers, math.ceil(num_tokens / block_size_t)))
+    nw = min(max_workers, triton.next_power_of_2(nw))
+    tpw = math.ceil(num_tokens / nw)
+    ptrs = _routing_ptrs_capacity(
+        world_size=world_size, num_tokens=num_tokens, topk=topk, num_local_experts=E_l,
+        m_multiple_of=_normalize_m_multiple_of(m_multiple_of), max_num_recv_tokens=max_num_recv_tokens,
+    )
+    pad = lambda n: (n + align - 1) // align * align
+    kept = pad(E_l * 4) + 3 * pad(ptrs * 8)
+    tmp = (pad(world_size * E_l * nw * 4) + pad(num_experts * 4) + pad(world_size * num_tokens * topk * 2)
+           + 3 * pad(world_size * E_l * nw * tpw * 8) + pad(world_size * E_l * nw * 8))
+    return kept, tmp
 
 
 def _routing_ptrs_capacity(
@@ -730,6 +762,7 @@ def dist_dispatch_routing(
     generate_bwd_gather_ptrs: bool = True,
     use_low_latency: bool = False,
     pointer_capacity_multiple_of: int = 1,
+    alloc: Callable[[tuple[int, ...], torch.dtype, bool], torch.Tensor] | None = None,
 ) -> DistDispatchRoutingOutput:
     """Compute routing indices for distributed grouped GEMM with expert parallelism.
 
@@ -899,10 +932,14 @@ def dist_dispatch_routing(
     num_workers = min(max_workers, triton.next_power_of_2(num_workers))
     num_tokens_per_worker = (num_tokens + num_workers - 1) // num_workers
 
-    per_rank_token_counts = torch.empty(
-        (world_size, num_local_experts, num_workers), dtype=torch.int32, device=device
-    )
-    num_tokens_per_rank = torch.empty((num_experts,), dtype=torch.int32, device=device)
+    def empty(shape, dtype, kept=False):
+        # alloc(shape, dtype, kept): the caller's memory (EPArena pool): kept = read by the backward
+        if alloc is not None:
+            return alloc(tuple(shape), dtype, kept)
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    per_rank_token_counts = empty((world_size, num_local_experts, num_workers), torch.int32)
+    num_tokens_per_rank = empty((num_experts,), torch.int32)
 
     # ========================================================================
     # PHASE 1: Gather expert IDs from NVLink to HBM
@@ -919,9 +956,7 @@ def dist_dispatch_routing(
     # int16 to match the routing buffer dtype: the gather kernel is a pure
     # memcpy, no widening needed, and downstream `_triton_dispatch_routing_split`
     # handles int16 since it does only equality / divmod against `num_experts`.
-    gathered_expert_ids = torch.empty(
-        (world_size, num_tokens, topk), dtype=torch.int16, device=device
-    )
+    gathered_expert_ids = empty((world_size, num_tokens, topk), torch.int16)
 
     # Launch Phase 1: Gather metadata from NVLink to HBM
     grid_gather = (world_size, gather_num_workers, 1)
@@ -952,30 +987,13 @@ def dist_dispatch_routing(
     # Intermediate pointer tensors are only written at matched token positions.
     # Backward gather pointers are skipped entirely for inference forward: a
     # None buffer flows through the split/combine kernels' ``is not None`` guards.
-    per_rank_bwd_gather_ptrs = (
-        torch.empty(
-            (world_size, num_local_experts, num_workers, num_tokens_per_worker),
-            dtype=torch.int64,
-            device=device,
-        )
-        if generate_bwd_gather_ptrs
-        else None
-    )
-    per_rank_fwd_gather_ptrs = torch.empty(
-        (world_size, num_local_experts, num_workers, num_tokens_per_worker),
-        dtype=torch.int64,
-        device=device,
-    )
-    per_rank_scatter_ptrs = torch.empty(
-        (world_size, num_local_experts, num_workers, num_tokens_per_worker),
-        dtype=torch.int64,
-        device=device,
-    )
+    per_rank_shape = (world_size, num_local_experts, num_workers, num_tokens_per_worker)
+    per_rank_bwd_gather_ptrs = empty(per_rank_shape, torch.int64) if generate_bwd_gather_ptrs else None
+    per_rank_fwd_gather_ptrs = empty(per_rank_shape, torch.int64)
+    per_rank_scatter_ptrs = empty(per_rank_shape, torch.int64)
 
     # Output tensors - initialized to zero as they are only partially written
-    num_tokens_per_local_experts = torch.empty(
-        (num_local_experts,), dtype=torch.int32, device=device
-    )
+    num_tokens_per_local_experts = empty((num_local_experts,), torch.int32, kept=True)
     # Each token can select at most one copy of each local expert, so the tight
     # worst-case receive bound uses min(topk, num_local_experts). Round the padded
     # bound itself so its length is a valid static blockscaled GEMM capacity.
@@ -988,13 +1006,9 @@ def dist_dispatch_routing(
         max_num_recv_tokens=max_num_recv_tokens,
         pointer_capacity_multiple_of=pointer_capacity_multiple_of,
     )
-    bwd_gather_ptrs = (
-        torch.empty((ptrs_size,), dtype=torch.int64, device=device)
-        if generate_bwd_gather_ptrs
-        else None
-    )
-    fwd_gather_ptrs = torch.empty((ptrs_size,), dtype=torch.int64, device=device)
-    scatter_ptrs = torch.empty((ptrs_size,), dtype=torch.int64, device=device)
+    bwd_gather_ptrs = empty((ptrs_size,), torch.int64, kept=True) if generate_bwd_gather_ptrs else None
+    fwd_gather_ptrs = empty((ptrs_size,), torch.int64, kept=True)
+    scatter_ptrs = empty((ptrs_size,), torch.int64, kept=True)
 
     # Launch Phase 2: Process gathered expert IDs with smaller tiles
     grid = (world_size, num_workers, 1)
@@ -1049,11 +1063,7 @@ def dist_dispatch_routing(
         1,
         1,
     )
-    compact_offsets = torch.empty(
-        (world_size, num_local_experts, compact_ctas_per_pair),
-        dtype=torch.int64,
-        device=device,
-    )
+    compact_offsets = empty((world_size, num_local_experts, compact_ctas_per_pair), torch.int64)
     _triton_dispatch_routing_prefix[(1, 1, 1)](
         per_rank_token_cnts_ptr=per_rank_token_counts,
         token_cnts_ptr=num_tokens_per_local_experts,

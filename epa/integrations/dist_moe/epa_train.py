@@ -15,12 +15,20 @@ import torch.distributed as dist
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ROOTS = {'upstream': os.environ.get('DIST_MOE_UPSTREAM', os.path.join(_HERE, '../../../dist_moe')),
          'fork': os.path.join(_HERE, 'dist_moe-epa')}
-H, I, E, K = 7168, 3072, 384, 6
+H, I, E, K = int(os.environ.get('MB_H', 7168)), int(os.environ.get('MB_I', 3072)), 384, 6
 
 
 def routing(T, kind, gen):
     if kind == 'uniform':
         scores = torch.rand(T, E, generator=gen, device='cuda')
+    elif kind.startswith('hot'):
+        # hot{p}: a fraction p of every GPU's tokens send all top-k routes to GPU 0's experts, the rest
+        # are uniform: GPU 0 receives (1 + (R - 1) p) x the balanced rows (p = 1: everything, R x)
+        p = float(kind[3:])
+        R = dist.get_world_size()
+        scores = torch.rand(T, E, generator=gen, device='cuda')
+        hot = torch.rand(T, generator=gen, device='cuda') < p
+        scores[:, : E // R] += 10.0 * hot[:, None]
     else:
         s_ = {'skew': 0.3, 'extreme': 1.0}[kind]
         order = torch.randperm(E, generator=torch.Generator(device='cuda').manual_seed(7), device='cuda')
@@ -48,6 +56,7 @@ def main():
     ap.add_argument('--routing', default='uniform')
     ap.add_argument('--slot', default='min', help="'min' (keep x only) or a slot capacity factor")
     ap.add_argument('--no-lean', action='store_true')
+    ap.add_argument('--host', action='store_true', help='EPA host fallback (EpaConfig.host_fallback)')
     ap.add_argument('--pool', type=float, default=0.0, help='EPA pool GiB per GPU (replaces --slot)')
     ap.add_argument('--layers', type=int, default=1)
     ap.add_argument('--tokens', type=int, default=4096)
@@ -84,7 +93,8 @@ def main():
         kw['activation_slot_capacity_factor'] = float(a.slot)
     if a.epa > 0:
         pool = dict(pool_bytes=int(a.pool * 2**30)) if a.pool else {}
-        kw['epa'] = dist_moe.api.EpaConfig(window_factor=a.epa, lean=not a.no_lean, **pool)
+        kw['epa'] = dist_moe.api.EpaConfig(window_factor=a.epa, lean=not a.no_lean, **pool,
+                                           **(dict(host_fallback=True) if a.host else {}))
     config = dist_moe.Config(**kw)
     torch.cuda.synchronize()
     m0 = torch.cuda.memory_allocated()
@@ -92,6 +102,12 @@ def main():
     torch.cuda.synchronize()
     m_ctx = torch.cuda.memory_allocated() - m0
     plan = ctx.memory_plan
+    tp = getattr(ctx.activation_buffer, 'ttp', None)
+    # every byte DistMOE allocates: the two-table pool, or the activation buffer plus the
+    # symmetric communication buffers (routing, dispatch, combine)
+    comm_bytes = sum(b.hdl.buffer_size if hasattr(b.hdl, 'buffer_size') else b.local().numel() * b.local().element_size()
+                     for b in (ctx.buffers.routing, ctx.buffers.dispatch, ctx.buffers.combine))
+    dm_bytes = tp.num_pages * tp.pool.page_bytes() if tp is not None else plan.total_device_buffer_bytes + comm_bytes
 
     def step():
         ctx.reset()
@@ -107,7 +123,11 @@ def main():
         p.grad = None
     out, x, scores = step()
     torch.cuda.synchronize()
-    if a.dump:
+    if os.environ.get('EPA_DEBUG_DECISIONS') and rank == 0:
+        dbg = getattr(ctx, '_dbg', [])
+        print('DECISIONS', [(bool(nr.item()), int(fr.item()) if fr is not None else None, int(rv.item()))
+                            for nr, fr, rv in dbg[:L]], flush=True)
+    if a.dump and not a.graph:
         os.makedirs(a.dump, exist_ok=True)
         torch.save({'out': fingerprint(out.detach()), 'gx': fingerprint(x.grad), 'gs': fingerprint(scores.grad),
                     'gw': [(fingerprint(w13.grad), fingerprint(w2.grad)) for w13, w2 in ws]}, f'{a.dump}/rank{rank}.pt')
@@ -127,9 +147,15 @@ def main():
             p.grad = None
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            step()
+            cap = step()
         run = graph.replay
         run()
+        if a.dump:   # the replayed step's outputs and gradients (graph mode: rounds as IF nodes)
+            torch.cuda.synchronize()
+            out, x, scores = cap
+            os.makedirs(a.dump, exist_ok=True)
+            torch.save({'out': fingerprint(out.detach()), 'gx': fingerprint(x.grad), 'gs': fingerprint(scores.grad),
+                        'gw': [(fingerprint(w13.grad), fingerprint(w2.grad)) for w13, w2 in ws]}, f'{a.dump}/rank{rank}.pt')
     else:
         for _ in range(a.warmup):
             for p in (p for pair in ws for p in pair):
@@ -138,6 +164,7 @@ def main():
     torch.cuda.synchronize()
     base = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
+    hc0 = tp.host_counts() if tp is not None and hasattr(tp, 'host_counts') else (0, 0)
     times = []
     for _ in range(a.iters):
         if not a.graph:
@@ -149,6 +176,18 @@ def main():
         e1.record()
         torch.cuda.synchronize()
         times.append(e0.elapsed_time(e1) * 1000)
+    if os.environ.get('EPA_PROF_GRAPH'):   # per-kernel GPU time over 3 replays of the step, every rank -> files
+        from torch.profiler import ProfilerActivity, profile
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            for _ in range(3):
+                run()
+            torch.cuda.synchronize()
+        agg = {}
+        for ev in prof.events():
+            if ev.device_type == torch.autograd.DeviceType.CUDA:
+                agg[ev.name[:90]] = agg.get(ev.name[:90], 0.0) + ev.device_time_total / 3
+        with open(f"{os.environ['EPA_PROF_GRAPH']}.{rank}.json", 'w') as f:
+            json.dump(agg, f)
     if os.environ.get('EPA_PROF') and rank == 0:
         from torch.profiler import ProfilerActivity, profile
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
@@ -157,17 +196,27 @@ def main():
     elif os.environ.get('EPA_PROF'):
         step(); torch.cuda.synchronize()
     peak_step = torch.cuda.max_memory_allocated() - base
+    hc1 = tp.host_counts() if tp is not None and hasattr(tp, 'host_counts') else (0, 0)
+    # per timed step, the most over the GPUs: frames and checkpoints in host memory
+    hostc = torch.tensor([(hc1[0] - hc0[0]) / a.iters, (hc1[1] - hc0[1]) / a.iters], device='cuda', dtype=torch.float64)
+    dist.all_reduce(hostc, op=dist.ReduceOp.MAX)
     med = torch.tensor([st.median(times)], device='cuda')
     dist.all_reduce(med, op=dist.ReduceOp.MAX)
     stats = torch.tensor([m_ctx, peak_step], device='cuda', dtype=torch.float64)
     dist.all_reduce(stats, op=dist.ReduceOp.MAX)
     if rank == 0:
         rec = dict(tag=a.tag, graph=a.graph, pkg=a.pkg, epa=a.epa, pool=a.pool, lean=not a.no_lean, routing=a.routing, slot=a.slot, layers=L, T=T, R=R,
-                   factor=a.factor, step_us=round(med.item(), 1), times_us=[round(t, 1) for t in times],
-                   context_bytes=int(stats[0].item()), step_peak_bytes=int(stats[1].item()),
+                   factor=a.factor, align=os.environ.get('DISTMOE_EPA_ALIGN', '0'), tile=int(os.environ.get('DISTMOE_EPA_TILE', '16')), step_us=round(med.item(), 1), times_us=[round(t, 1) for t in times],
+                   context_bytes=int(stats[0].item()), ttp=tp is not None, distmoe_bytes=int(dm_bytes),
+                   ttp_errors=tp.errors() if tp is not None else 0, step_peak_bytes=int(stats[1].item()),
                    buffer_bytes=plan.total_device_buffer_bytes, scratch_bytes=plan.device_scratch_bytes,
                    slot_bytes=plan.activation_slot_bytes, window_rows=plan.device_scratch_capacity_rows,
-                   capacity_rows=plan.total_scratch_capacity_rows, max_recv_rows=int(recv.max().item()))
+                   capacity_rows=plan.total_scratch_capacity_rows, max_recv_rows=int(recv.max().item()),
+                   imbalance=round(recv.max().item() / (T * K), 3), host=a.host,
+                   host_bytes=int(getattr(tp, 'host_bytes', 0) or 0) if tp is not None else 0,
+                   host_frames_per_step=hostc[0].item(), host_cks_per_step=hostc[1].item(),
+                   host_tier=getattr(tp, 'tier', None) if a.host else None,
+                   rounds_window=getattr(tp, 'window_rows', None) if a.host else None)
         print('RESULT', json.dumps(rec), flush=True)
         if a.out:
             with open(a.out, 'a') as f:

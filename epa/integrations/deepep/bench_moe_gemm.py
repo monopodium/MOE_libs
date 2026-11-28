@@ -9,11 +9,13 @@ Layer (captured in a CUDA graph, no CPU sync anywhere):
 Modes:
   upstream  DeepEP allocates recv_x for the worst case (R * T * min(k, L) rows + alignment);
             h, a and y have the same rows
-  segment   EP_EPA_SEG_ROWS = beta x the mean expanded rows (+ alignment of every expert):
-            recv_x, h and a have that many rows, and y is leased in place: GEMM 2 writes into
-            recv_x's rows, which GEMM 1 has finished reading; combine writes its output into a,
-            which GEMM 2 has finished reading. Rows past the segment are borrowed from other GPUs'
-            unused segment tails (no separate spill buffer)
+  segment   EP_EPA_SEG_ROWS = C = beta x the mean expanded rows (+ alignment of every expert),
+            kept in pages of 128 rows (epa/segment.cuh): each local expert keeps its pages across
+            calls, and a page table maps every 128-row tile of the expanded layout to its page.
+            GEMM 1 reads recv_x and GEMM 2 writes y through that table (DeepGEMM epa_pages), so y
+            is leased in recv_x's pages, which GEMM 1 has finished reading; h and a have C rows;
+            combine writes its output into a, which GEMM 2 has finished reading. Tiles past C use
+            pages other GPUs lend this call; their rows run through work buffers in pieces
 Checks: the combined output is bitwise the same in both modes, every rank's rows fit the
 segment, and a few tokens match a torch reference of the layer.
 """
@@ -38,30 +40,31 @@ KV_TOKEN_BYTES = (512 + 64) * 2 * 61
 # WORK buffers in NP pieces (pull, GEMMs; their y is leased into the segment's dead h)
 
 
+def seg_region_bytes(rows, row_bytes, P, L, world):
+    """Bytes of the EPArena segment at the tail of the EP buffer (epa::Segment::region_bytes)."""
+    pages = rows // P
+    tiles = world * pages
+    b = 4096 + pages * P * row_bytes + 4 * (tiles + L + L * pages + pages)
+    return (b + (2 << 20) - 1) // (2 << 20) * (2 << 20)
+
+
 @triton.jit
-def seg_rows_copy(work, hdr, base_row, total_ptr, H: tl.constexpr, BLOCK: tl.constexpr, PUSH: tl.constexpr):
-    """Row j of a piece <-> logical row base_row + j of the segment (>= C: a borrowed row on another
-    GPU, found in the header's chunk table). PUSH = 0: pull into work; 1: push work back."""
+def seg_rows_copy(work, hdr, tp, base_row, total_ptr, H: tl.constexpr, P: tl.constexpr, BLOCK: tl.constexpr, PUSH: tl.constexpr):
+    """Row j of a piece <-> logical row base_row + j of the segment (>= C: a row in a page another
+    GPU lent, found in the page table tp). PUSH = 0: pull into work; 1: push work back."""
     j = tl.program_id(0)
     r = base_row + j
     if r >= tl.load(total_ptr):
         return
-    n = tl.load(hdr + 4)
-    addr = tl.zeros((), dtype=tl.int64)
-    found = 0
-    for k in range(16):
-        first = tl.load(hdr + 16 + 4 * k + 1)
-        rows = tl.load(hdr + 16 + 4 * k + 2)
-        hit = (k < n) & (found == 0) & (r >= first) & (r < first + rows)
-        lender = tl.load(hdr + 16 + 4 * k)
-        phys = tl.load(hdr + 16 + 4 * k + 3)
-        lo = tl.load(hdr + 128 + 2 * lender).to(tl.uint32).to(tl.int64)
-        hi = tl.load(hdr + 128 + 2 * lender + 1).to(tl.int64)
-        base = (hi << 32) | lo
-        addr = tl.where(hit, base + (phys + r - first).to(tl.int64) * (H * 2), addr)
-        found = tl.where(hit, 1, found)
-    if found == 0:
+    c = tl.load(tp + r // P)
+    if c == -1:
         return
+    g = -c - 2
+    owner = g >> 20
+    page = (g & ((1 << 20) - 1)).to(tl.int64)
+    lo = tl.load(hdr + 128 + 2 * owner).to(tl.uint32).to(tl.int64)
+    hi = tl.load(hdr + 128 + 2 * owner + 1).to(tl.int64)
+    addr = ((hi << 32) | lo) + (page * P + (r % P)) * (H * 2)
     ptr = addr.to(tl.pointer_type(tl.bfloat16), bitcast=True)
     for c0 in range(0, H, BLOCK):
         c = c0 + tl.arange(0, BLOCK)
@@ -85,18 +88,15 @@ def silu_mul(h, a, total_ptr, I: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def seg_redirect(hdr, R: tl.constexpr, cap_rows: tl.constexpr):
-    """After the borrowed pieces: their y lives in the leased GEMM 1 output buffer (chunk lender R),
-    so combine reads it locally."""
+def seg_redirect(hdr, tp, R: tl.constexpr, P: tl.constexpr, cap_rows: tl.constexpr):
+    """After the borrowed pieces: their y lives in the leased GEMM 1 output buffer (owner R, page
+    k = its rows [k * P, (k + 1) * P)), so combine reads it locally. One program per tile."""
+    k = tl.program_id(0)
     C = tl.load(hdr + 0)
     total = tl.load(hdr + 5)
     nb = tl.minimum(tl.maximum(total - C, 0), cap_rows)
-    o = hdr + 16
-    tl.store(o, R)
-    tl.store(o + 1, C)
-    tl.store(o + 2, nb)
-    tl.store(o + 3, 0)
-    tl.store(hdr + 4, tl.where(nb > 0, 1, 0))
+    if k * P < nb:
+        tl.store(tp + C // P + k, -(2 + ((R << 20) | k)))
 
 
 def expert_weights(e, device):
@@ -180,22 +180,25 @@ def _worker(rank, world, args):
         mean_rows = max(T * K + L * ALIGN // 2, L * ALIGN)
         seg_rows = math.ceil(args.beta * mean_rows)
         seg_rows = (seg_rows + ALIGN - 1) // ALIGN * ALIGN
+        seg_rows += (args.spill + ALIGN - 1) // ALIGN * ALIGN   # --spill: more rows of this GPU's own (in pages)
         # only the segment mode needs the segment and the borrowing buffers (a run with
         # --modes upstream or cpusync allocates none of them, so a --budget-mb test is fair)
         SEG = 'segment' in args.modes
-        seg_bytes = 4096 + seg_rows * H * 2
+        seg_bytes = seg_region_bytes(seg_rows, H * 2, ALIGN, L, world)
         if SEG:
             os.environ['EP_EPA_SEG_BYTES'] = str(seg_bytes)
         buf = deep_ep.EPBuffer(group, num_max_tokens_per_rank=T, hidden=H, num_topk=K,
                                allow_hybrid_mode=False, explicitly_destroy=True)
         os.environ.pop('EP_EPA_SEG_BYTES', None)
         if SEG:
-            buf.runtime.epa_seg_init(seg_rows, H * 2)
+            buf.runtime.epa_seg_init(seg_rows, H * 2, ALIGN, L)
             dist.barrier()
             hdr = buf.runtime.epa_seg_header()
+            tp = buf.runtime.epa_seg_tables()[:world * (seg_rows // ALIGN)]   # page code of every logical tile
             WORK, NP, sr = args.work, args.pieces, seg_rows
         else:
             hdr = torch.zeros(1024, dtype=torch.int32, device='cuda')
+            tp = torch.zeros(1, dtype=torch.int32, device='cuda')
             WORK, NP, sr = 0, 0, 1
         # segment mode keeps h / a persistent: after the local GEMMs h is IDLE and is leased to the
         # borrowed rows' y (lender R in the chunk table); pieces are pulled into 2 work buffers
@@ -308,7 +311,7 @@ def _worker(rank, world, args):
                 M = rx.shape[0]
                 assert not m['seg'] or M == seg_rows   # piece_pull's first logical row is C + p * WORK
                 if m['seg'] and m.get('snap'):   # the chunk table as dispatch wrote it (eager runs only)
-                    m['chunks'] = hdr[:96].clone()
+                    m['chunks'] = hdr[:96].clone()   # lenders of this call at [16 + 3j] (GPU, first row, tiles), count [15]
                 if m['seg']:   # local rows: the segment's first C rows
                     total = psum[-1:]
                     psum_l = psum.clamp(max=M)
@@ -317,7 +320,7 @@ def _worker(rank, world, args):
                         s2.wait_event(ev_d)
                         with torch.cuda.stream(s2):   # the first pieces now; later ones once their buffer is free
                             for p in range(min(NP, len(works))):
-                                seg_rows_copy[(WORK,)](works[p], hdr, M + p * WORK, total, H=H, BLOCK=1024, PUSH=0)
+                                seg_rows_copy[(WORK,)](works[p], hdr, tp, M + p * WORK, total, H=H, P=ALIGN, BLOCK=1024, PUSH=0)
                                 ev_pull[p].record(s2)
                     h, a = h_seg, a_seg
                 else:
@@ -325,8 +328,10 @@ def _worker(rank, world, args):
                     h = torch.empty(M, 2 * I, device='cuda', dtype=torch.bfloat16)
                     a = torch.empty(M, I, device='cuda', dtype=torch.bfloat16)
                 pf = PF and m['seg'] and WORK and NP
+                # segment: recv_x's rows are in pages; GEMM 1 reads A and GEMM 2 writes D through the page table
                 deep_gemm.m_grouped_bf16_gemm_nt_contiguous(rx, W13, h, psum_l, use_psum_layout=True,
-                                                            epa_prefetch=piece_pull(0) if pf else None)
+                                                            epa_prefetch=piece_pull(0) if pf else None,
+                                                            epa_pages=(tp, ALIGN, 1) if m['seg'] else None)
                 pieces_on = bool(m['seg'] and WORK and NP)
                 if paging and not pieces_on:
                     page_in(li)
@@ -334,7 +339,8 @@ def _worker(rank, world, args):
                 del h
                 y = rx if m['seg'] else torch.empty_like(rx)   # segment: y leased in recv_x's rows
                 deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, W2, y, psum_l, use_psum_layout=True,
-                                                            epa_prefetch=piece_pull(1) if pf and NP > 1 else None)
+                                                            epa_prefetch=piece_pull(1) if pf and NP > 1 else None,
+                                                            epa_pages=(tp, ALIGN, 2) if m['seg'] else None)
                 del a
                 if m['seg']:
                     if WORK and NP:   # every piece's row counts in one go: row p = (psum - base_p) clamped to [0, WORK]
@@ -366,7 +372,7 @@ def _worker(rank, world, args):
                             q = p + len(works)
                             s2.wait_event(ev_g1[p])
                             with torch.cuda.stream(s2):
-                                seg_rows_copy[(WORK,)](works[q % len(works)], hdr, M + q * WORK, total, H=H, BLOCK=1024, PUSH=0)
+                                seg_rows_copy[(WORK,)](works[q % len(works)], hdr, tp, M + q * WORK, total, H=H, P=ALIGN, BLOCK=1024, PUSH=0)
                                 ev_pull[q].record(s2)
                         silu_mul[(WORK,)](h_p, a_p, psum_p[-1:], I=I, BLOCK=1024)
                         deep_gemm.m_grouped_bf16_gemm_nt_contiguous(   # g2: its buffer is free, prefetch piece p + 2
@@ -375,7 +381,7 @@ def _worker(rank, world, args):
                     for _ in range(opened):
                         gcap.end_capture_to_conditional_node()
                     if WORK and NP:   # combine reads the borrowed rows' y from the leased h, locally
-                        seg_redirect[(1,)](hdr, R=world, cap_rows=COVER)
+                        seg_redirect[(triton.cdiv(COVER, ALIGN),)](hdr, tp, R=world, P=ALIGN, cap_rows=COVER)
                 if paging and pieces_on:   # the borrowed pieces' GEMM 1 came last
                     page_in(li)
                 out, _, _ = buf.combine(x=y, handle=handle, topk_weights=None,
@@ -406,7 +412,7 @@ def _worker(rank, world, args):
                 h_ = hdr.tolist() if m['seg'] else [0] * 8
                 if m['seg']:   # where this GPU's rows went: segment, other GPUs
                     ch = m['chunks'].tolist()
-                    pieces = [(ch[16 + 4 * k], ch[16 + 4 * k + 2]) for k in range(ch[4])]
+                    pieces = [(ch[16 + 3 * k], ch[18 + 3 * k] * ALIGN) for k in range(ch[15])]
                     print('ROWS ' + json.dumps(dict(rank=rank, rows=total, segment=min(total, M),
                                                     borrowed={str(g): r for g, r in pieces if g < world})), flush=True)
                 info[m['name']] = dict(rows_alloc=M, rows_used=total,
@@ -509,7 +515,7 @@ def _worker(rank, world, args):
                 dist.all_gather(allv, v)
                 allv = torch.stack(allv)
                 if rank == 0:
-                    rec = dict(T=T, routing=routing, world=world, mode=m['name'], beta=args.beta,
+                    rec = dict(T=T, routing=routing, world=world, mode=m['name'], beta=args.beta, spill=args.spill,
                                work=WORK, pieces=NP,
                                layer_us_median=round(graph_us[m['name']]['median'], 1),
                                layer_us_max_rank=round(graph_us[m['name']]['max'], 1),
@@ -549,6 +555,7 @@ if __name__ == '__main__':
     p.add_argument('--port', type=int, default=29691)
     p.add_argument('--out', default='')
     p.add_argument('--profile', type=int, default=0)
+    p.add_argument('--spill', type=int, default=0, help='segment: this many more rows of its own, on top of beta x the mean')
     p.add_argument('--work', type=int, default=0, help='rows of the work buffer for borrowed rows (0: no borrowing)')
     p.add_argument('--pieces', type=int, default=0, help='borrowed pieces of WORK rows each (0 with --work: enough to fill the leased h)')
     p.add_argument('--cond', type=int, default=1,

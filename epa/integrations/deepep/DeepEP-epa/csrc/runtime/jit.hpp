@@ -24,7 +24,7 @@ inline void init_jit(const std::string& library_root_path, const std::string& nc
         "EP",
         {},
         {library_include_dir},
-        {"deep_ep/"});
+        {"deep_ep/", "epa/"});   // epa/ too: EPArena headers (ttp.cuh, segment.cuh) change kernels
 
     jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::CUDA>>([config, nccl_include_dir] {
         auto runtime = std::make_shared<deep_jit::Runtime<deep_jit::CUDA>>(config);

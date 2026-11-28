@@ -127,6 +127,9 @@ def _triton_swiglu_fwd(  # noqa: C901
     SITU_GLU: tl.constexpr,
     SITU_GLU_GATE_BETA: tl.constexpr,
     SITU_GLU_UP_BETA: tl.constexpr,
+    XY_MAP: tl.constexpr = False,
+    Z_MAP: tl.constexpr = False,
+    TILE: tl.constexpr = 128,
 ):
     """Unified Triton kernel for SwiGLU forward pass with persistent kernel design.
 
@@ -211,6 +214,15 @@ def _triton_swiglu_fwd(  # noqa: C901
         t = (row_tile * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
         # Create mask to handle boundary conditions
         mask_t = t < T
+        # tile-mapped rows (int64[2] offsets: [offset, map], dist_moe/kernels/_tile_map.py)
+        t_xy = t
+        t_z = t
+        if XY_MAP:
+            map_xy = tl.load(xy_offset_ptr + 1).to(tl.pointer_type(tl.int32))
+            t_xy = tl.load(map_xy + t // TILE, mask=mask_t, other=0).to(tl.int64) * TILE + t % TILE
+        if Z_MAP:
+            map_z = tl.load(z_offset_ptr + 1).to(tl.pointer_type(tl.int32))
+            t_z = tl.load(map_z + t // TILE, mask=mask_t, other=0).to(tl.int64) * TILE + t % TILE
 
         # Loop over this tile's columns in blocks of BLOCK_D
         for offset_d in tl.range(d_start, d_end, BLOCK_D):
@@ -225,10 +237,10 @@ def _triton_swiglu_fwd(  # noqa: C901
             # Load input blocks from HBM to SRAM
             # Cast to float32 for computation precision
             x = tl.load(
-                ptr_x + t[:, None] * stride_x_t + d[None, :], mask=mask, other=0.0
+                ptr_x + t_xy[:, None] * stride_x_t + d[None, :], mask=mask, other=0.0
             ).to(tl.float32)
             y = tl.load(
-                ptr_y + t[:, None] * stride_y_t + d[None, :], mask=mask, other=0.0
+                ptr_y + t_xy[:, None] * stride_y_t + d[None, :], mask=mask, other=0.0
             ).to(tl.float32)
 
             z = _apply_swiglu_fwd(
@@ -244,7 +256,7 @@ def _triton_swiglu_fwd(  # noqa: C901
             )
 
             # Store result back to HBM
-            tl.store(ptr_z + t[:, None] * stride_z_t + d[None, :], z, mask=mask)
+            tl.store(ptr_z + t_z[:, None] * stride_z_t + d[None, :], z, mask=mask)
 
             # Opt-in clip counting on the pre-activation gate (x) and up (y)
             # tensors already loaded above. Strict `>` matches the torch /
@@ -430,12 +442,12 @@ def swiglu_fwd(
         # Check activation_buffer
         assert activation_buffer.is_contiguous(), "activation_buffer must be contiguous"
         # Check x is an offset tensor (xy_offset)
-        assert x.shape == (1,) and x.dtype == torch.int64, (
+        assert x.shape in ((1,), (2,)) and x.dtype == torch.int64, (
             f"x must be shape [1] and dtype int64 when activation_buffer is provided, got shape={x.shape}, dtype={x.dtype}"
         )
         # Check z is an offset tensor (z_offset)
         assert z is not None, "z (z_offset) required when activation_buffer is provided"
-        assert z.shape == (1,) and z.dtype == torch.int64, (
+        assert z.shape in ((1,), (2,)) and z.dtype == torch.int64, (
             f"z must be shape [1] and dtype int64 when activation_buffer is provided, got shape={z.shape}, dtype={z.dtype}"
         )
         assert num_recv_tokens is not None, "num_recv_tokens required"
@@ -490,6 +502,9 @@ def swiglu_fwd(
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
+            XY_MAP=xy_offset.numel() == 2,
+            Z_MAP=z_offset.numel() == 2,
+            TILE=int(__import__('os').environ.get('DISTMOE_EPA_TILE', '16')),
         )
 
         return z_offset
@@ -835,7 +850,7 @@ def swiglu_bwd(
         # Check activation_buffer
         assert activation_buffer.is_contiguous(), "activation_buffer must be contiguous"
         # Check dz is an offset tensor (dz_offset)
-        assert dz.shape == (1,) and dz.dtype == torch.int64, (
+        assert dz.shape == (1,) and dz.dtype == torch.int64, (  # tile maps: native fused backward only
             f"dz must be shape [1] and dtype int64 when activation_buffer is provided, got shape={dz.shape}, dtype={dz.dtype}"
         )
         # Check x is an offset tensor (xy_offset)

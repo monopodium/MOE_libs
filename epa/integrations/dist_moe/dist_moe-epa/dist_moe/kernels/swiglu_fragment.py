@@ -32,6 +32,7 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
 from ._grouped_gemm_config import NATIVE_SWIGLU_EMIT_H1_GROUP_SIZE
+from ._tile_map import tm_row
 from ._quant_conversion import (
     _cvt_f16x2_to_f32x2,
     _cvt_f32x2_to_f16x2_rn,
@@ -56,6 +57,9 @@ class SwigluH2Epilogue(NamedTuple):
     clamped: bool
     alpha: float
     limit: float
+    # tile maps of h1 / h2 (_tile_map.py), None: plain rows
+    h1_map: object = None
+    h2_map: object = None
 
 
 def h1_swiglu_epilogue(
@@ -64,6 +68,8 @@ def h1_swiglu_epilogue(
     h1_base_ptr: cutlass.Int64,
     rows,
     h1_row_stride: cutlass.Int32,
+    h1_map=None,
+    h2_map=None,
 ) -> SwigluH2Epilogue | None:
     """The epilogue's `SwigluH2Epilogue` if `kernel.swiglu_emit_h1`, else None."""
     if not kernel.swiglu_emit_h1:
@@ -83,6 +89,8 @@ def h1_swiglu_epilogue(
         kernel.swiglu_clamped,
         kernel.swiglu_alpha,
         kernel.swiglu_limit,
+        h1_map,
+        h2_map,
     )
 
 
@@ -202,7 +210,7 @@ def store_swiglu_h2_fragment(
             for chunk in cutlass.range_constexpr(2):
                 _copy_store_u32_words(
                     swiglu.m_h2_words,
-                    cm_start + row_in_group,
+                    tm_row(swiglu.h2_map, cm_start) + row_in_group,
                     input_col // cutlass.Int32(4) + cutlass.Int32(chunk * group // 4),
                     out,
                     group // 4,
@@ -281,6 +289,8 @@ def store_swiglu_h2_from_h1(
         cute.arch.fence_proxy("async.global")
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
     up_word_col = n_size // cutlass.Int32(4)
+    h1_start = tm_row(swiglu.h1_map, cm_start)
+    h2_start = tm_row(swiglu.h2_map, cm_start)
     for mma_m_idx in cutlass.range_constexpr(num_mma_atoms_m):
         row_in_group = (
             tile_m_idx * cutlass.Int32(block_size_m)
@@ -288,7 +298,8 @@ def store_swiglu_h2_from_h1(
             + cluster_cta_rank * cutlass.Int32(atom_cta_m)
             + tidx
         )
-        row = cm_start + row_in_group
+        row_h1 = h1_start + row_in_group
+        row_h2 = h2_start + row_in_group
         for mma_n_idx in cutlass.range_constexpr(num_mma_atoms_n):
             for subtile_idx in cutlass.range(subtile_cnt, unroll=1):
                 input_col = (
@@ -301,7 +312,8 @@ def store_swiglu_h2_from_h1(
                 if input_col + cutlass.Int32(2 * group) <= n_size:
                     _swiglu_h2_row_subtile(
                         swiglu,
-                        row,
+                        row_h1,
+                        row_h2,
                         row_in_group < m_size,
                         input_col // cutlass.Int32(4),
                         up_word_col,
@@ -313,6 +325,7 @@ def store_swiglu_h2_from_h1(
 def _swiglu_h2_row_subtile(
     swiglu: SwigluH2Epilogue,
     row: cutlass.Int32,
+    row_h2: cutlass.Int32,
     row_valid,
     word_col: cutlass.Int32,
     up_word_col: cutlass.Int32,
@@ -350,7 +363,7 @@ def _swiglu_h2_row_subtile(
         for c in cutlass.range_constexpr(2):
             _copy_store_u32_words(
                 swiglu.m_h2_words,
-                row,
+                row_h2,
                 word_col + cutlass.Int32(c * chunk),
                 out,
                 chunk,

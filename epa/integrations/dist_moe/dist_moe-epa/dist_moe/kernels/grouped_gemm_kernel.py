@@ -21,6 +21,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
 from ._dsl_compat import thread_exit
+from ._tile_map import tm_row
 from .blockscaled_quantization_common import device_trap
 from .config import blockscaled_epilogue_subtile_divisor
 from .grouped_gemm_tiles import (
@@ -157,7 +158,8 @@ def _require_valid_activation_buffer_range(
     activation_buffer_size_bytes: cutlass.Int64,
     warp_scoped_diagnostic: cutlass.Constexpr[bool],
 ) -> None:
-    if (
+    # a negative size: the range is not checked (EPArena host fallback: frames in host memory)
+    if (activation_buffer_size_bytes >= cutlass.Int64(0)) & (
         (byte_offset < cutlass.Int64(0))
         | (byte_extent < cutlass.Int64(0))
         | (
@@ -1340,6 +1342,8 @@ class GroupedGemmKernel:
         BLOCK_SIZE_K: cutlass.Constexpr[int],
         NUM_CTAS: cutlass.Constexpr[int],
         secondary_operands=None,
+        a_map_addr=None,
+        b_map_addr=None,
     ):
         """TMA producer task. Ports the TLX producer body in control flow,
         with intentional 2-CTA cooperative-tile semantics (see deltas below).
@@ -1390,6 +1394,13 @@ class GroupedGemmKernel:
             b_offset = cutlass.Int64(b_offset_tensor[0])
             a_base_eff = a_base_ptr + a_offset
             b_base_eff = b_base_ptr + b_offset
+            # int64[2] offsets: [byte offset, tile map] (EPArena pool, _tile_map.py)
+            if cutlass.const_expr(cute.size(a_offset_tensor.shape) == 2):
+                a_map_addr = cutlass.Int64(a_offset_tensor[1])
+            if cutlass.const_expr(cute.size(b_offset_tensor.shape) == 2):
+                b_map_addr = cutlass.Int64(b_offset_tensor[1])
+        if cutlass.const_expr(self.SWAP_AB and (a_map_addr is not None or b_map_addr is not None)):
+            raise ValueError("tile-mapped operands do not support SWAP_AB")
             if cutlass.const_expr(problem_type == _WGRAD):
                 if (cute.arch.block_idx()[0] == 0) & (cute.arch.lane_idx() == 0):
                     _require_valid_activation_buffer_range(
@@ -1476,7 +1487,7 @@ class GroupedGemmKernel:
                         )
                     else:
                         a_off_bytes = (
-                            cutlass.Int64(work.split_prefix)
+                            cutlass.Int64(tm_row(a_map_addr, work.split_prefix))
                             * cutlass.Int64(a_s0)
                             * cutlass.Int64(elem_size_bytes_a)
                         )
@@ -1488,7 +1499,7 @@ class GroupedGemmKernel:
                         )
                 elif cutlass.const_expr(problem_type == _DGRAD):
                     a_off_bytes = (
-                        cutlass.Int64(work.split_prefix)
+                        cutlass.Int64(tm_row(a_map_addr, work.split_prefix))
                         * cutlass.Int64(a_s0)
                         * cutlass.Int64(elem_size_bytes_a)
                     )
@@ -1500,12 +1511,12 @@ class GroupedGemmKernel:
                     )
                 else:
                     a_off_bytes = (
-                        cutlass.Int64(work.split_prefix)
+                        cutlass.Int64(tm_row(a_map_addr, work.split_prefix))
                         * cutlass.Int64(a_s1)
                         * cutlass.Int64(elem_size_bytes_a)
                     )
                     b_off_bytes = (
-                        cutlass.Int64(work.split_prefix)
+                        cutlass.Int64(tm_row(b_map_addr, work.split_prefix))
                         * cutlass.Int64(b_s1)
                         * cutlass.Int64(elem_size_bytes_b)
                     )
@@ -2005,6 +2016,7 @@ class GroupedGemmKernel:
         NUM_CTAS: cutlass.Constexpr[int],
         secondary_operands=None,
         swiglu_h2=None,
+        c_map_addr=None,
     ):
         """Epilogue consumer task. Ports the TLX epilogue + ``_epi_tile_inner``
         in control flow; the same cooperative-tile delta as the producer/MMA
@@ -2085,7 +2097,7 @@ class GroupedGemmKernel:
                     c_row_prefix = cutlass.Int64(g) * cutlass.Int64(m_size)
                     c_row_stride = c_s0
                 else:
-                    c_row_prefix = cutlass.Int64(work.split_prefix)
+                    c_row_prefix = cutlass.Int64(tm_row(c_map_addr, work.split_prefix))
                     c_row_stride = c_s1 if self.SWAP_AB else c_s0
                 c_base_g = c_base_ptr + (
                     c_row_prefix

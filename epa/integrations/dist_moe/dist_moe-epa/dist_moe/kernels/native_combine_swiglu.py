@@ -18,6 +18,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32
 
+from ._tile_map import tm_row
 from ._quant_conversion import (
     _cvt_f16x2_to_f32x2,
     _cvt_f32x2_to_f16x2_rn,
@@ -253,6 +254,9 @@ def native_swiglu_bwd_producer_body(
     alpha: cutlass.Constexpr[float],
     limit: cutlass.Constexpr[float],
     emit_h2: cutlass.Constexpr[bool] = False,
+    dz_map=None,
+    h1_map=None,
+    dxy_map=None,
 ) -> None:
     """Per-warp item loop. Items walk (group, rotated M tile, row chunk) in
     the GEMM's tile order; every M tile, including a group's partial tail,
@@ -277,6 +281,10 @@ def native_swiglu_bwd_producer_body(
         m_size = cutlass.Int32(split_sizes[g])
         group_act_tiles = ceil_div(m_size, cutlass.Int32(BLOCK_SIZE_M))
         item_end = item_start + group_act_tiles * cutlass.Int32(ITEMS_PER_TILE)
+        # group starts through the tile maps (_tile_map.py)
+        dz_start = tm_row(dz_map, start_m)
+        h1_start = tm_row(h1_map, start_m)
+        dxy_start = tm_row(dxy_map, start_m)
         while (item >= item_start) and (item < item_end):
             local = item - item_start
             act_tile = local // cutlass.Int32(ITEMS_PER_TILE)
@@ -287,16 +295,16 @@ def native_swiglu_bwd_producer_body(
             row0 = act_tile * cutlass.Int32(BLOCK_SIZE_M) + chunk * cutlass.Int32(ROWS)
             for r in cutlass.range_constexpr(ROWS):
                 if row0 + cutlass.Int32(r) < m_size:
-                    grow = cutlass.Int64(start_m + row0 + cutlass.Int32(r))
+                    lrow = row0 + cutlass.Int32(r)
                     _native_swiglu_bwd_row(
                         dz_base_ptr
-                        + grow * cutlass.Int64(dz_s0) * cutlass.Int64(elem_bytes)
+                        + cutlass.Int64(dz_start + lrow) * cutlass.Int64(dz_s0) * cutlass.Int64(elem_bytes)
                         + lane_bytes,
                         h1_base_ptr
-                        + grow * cutlass.Int64(h1_s0) * cutlass.Int64(elem_bytes)
+                        + cutlass.Int64(h1_start + lrow) * cutlass.Int64(h1_s0) * cutlass.Int64(elem_bytes)
                         + lane_bytes,
                         dxy_base_ptr
-                        + grow * cutlass.Int64(dxy_s0) * cutlass.Int64(elem_bytes)
+                        + cutlass.Int64(dxy_start + lrow) * cutlass.Int64(dxy_s0) * cutlass.Int64(elem_bytes)
                         + lane_bytes,
                         half_bytes,
                         batches,

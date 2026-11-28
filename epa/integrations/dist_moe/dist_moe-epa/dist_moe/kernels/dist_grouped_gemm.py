@@ -22,6 +22,7 @@ per-function ``# noqa: C901`` because flake8 (the lint backend used
 in this repo) does not honor file-level per-rule disables.
 """
 
+from ._tile_map import range_bytes as _tm_range_bytes
 import cutlass
 import cutlass.torch as cutlass_torch
 import torch
@@ -109,6 +110,11 @@ _L2_B_BUDGET_FRACTION: float = 0.5
 
 _PADDING_SOURCE_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 _PADDING_SINK_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+
+
+def _tile_rows() -> int:
+    from ._tile_map import TILE_ROWS
+    return TILE_ROWS
 
 
 def _padding_row(
@@ -507,7 +513,7 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
         if use_activation_buffer:
             if (
                 swiglu_output.dtype != torch.int64
-                or swiglu_output.shape != (1,)
+                or swiglu_output.shape not in ((1,), (2,))
                 or swiglu_output.device != x.device
                 or not swiglu_output.is_contiguous()
             ):
@@ -542,13 +548,13 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             # save them and rebuild as max-shape buffer views so the host
             # TMA-atom build sees correct shape/strides. Kernel patches
             # the descriptor base ptr at runtime.
-            assert y is not None and y.dtype == torch.int64 and y.shape == (1,), (
+            assert y is not None and y.dtype == torch.int64 and y.shape in ((1,), (2,)), (
                 "y must be int64[1] offset tensor in activation_buffer mode"
             )
             assert (
                 x_gathered is not None
                 and x_gathered.dtype == torch.int64
-                and x_gathered.shape == (1,)
+                and x_gathered.shape in ((1,), (2,))
             ), "x_gathered must be int64[1] offset tensor in activation_buffer mode"
             if swiglu_emit_h1:
                 _validate_activation_buffer_args(activation_buffer, y, x_gathered)
@@ -598,7 +604,7 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             # `x` is an int64[1] byte-offset; actual A data lives at
             # `activation_buffer + offset`. Build a max-shape view;
             # kernel patches the descriptor base ptr at runtime.
-            assert x.dtype == torch.int64 and x.shape == (1,), (
+            assert x.dtype == torch.int64 and x.shape in ((1,), (2,)), (
                 "x must be int64[1] offset tensor in activation_buffer mode"
             )
             input_offset_t = x
@@ -702,7 +708,8 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
     token_tile = int(cfg["BLOCK_SIZE_N"] if swap_ab else cfg["BLOCK_SIZE_M"])
     has_padded_activation = m_multiple_of is not None and not use_activation_buffer
     host_a_tensormap = has_padded_activation and not swap_ab
-    has_padding_sentinels = has_padding_sentinels or has_padded_activation
+    # padded routing (m_multiple_of) marks pad rows with 0 pointers: gather a zero row, scatter to a sink
+    has_padding_sentinels = has_padding_sentinels or m_multiple_of is not None
     if has_padded_activation and m_multiple_of % token_tile != 0:
         raise ValueError(
             f"m_multiple_of={m_multiple_of} must be divisible by the activation "
@@ -901,7 +908,7 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             swiglu_output if use_fused_swiglu_dispatch else dummy_offset
         )
         activation_buffer_base_ptr_i64 = activation_buffer.data_ptr()
-        activation_buffer_size_bytes = activation_buffer.nbytes
+        activation_buffer_size_bytes = _tm_range_bytes(activation_buffer)
     else:
         output_offset_for_kernel = dummy_offset
         gathered_offset_for_kernel = dummy_offset
@@ -1014,6 +1021,19 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
         kernel.swiglu_emit_h2,
         kernel.swiglu_emit_h1,
         kernel.GATHER_K_SEGMENTS,
+        # int64[2] offsets carry tile maps (_tile_map.py): traced into the kernel
+        _tile_rows(),
+        tuple(
+            t.numel()
+            for t in (
+                output_offset_for_kernel,
+                gathered_offset_for_kernel,
+                input_offset_for_kernel,
+                swiglu_output_offset_for_kernel,
+                swiglu_dz if use_fused_swiglu_bwd and use_activation_buffer else dummy_offset,
+                swiglu_h1 if use_fused_swiglu_bwd and use_activation_buffer else dummy_offset,
+            )
+        ),
     )
     # Kernel-logical axes depend on problem_type:
     #   FPROP: out=N_w, in=K_w    → kernel (kernel_M, N_w, K_w)
@@ -1377,7 +1397,7 @@ def dist_grouped_gemm_wgrad_dispatch(
     dims = (hidden_dim_dy, hidden_dim_x, 0, symm_mem_buffer.hdl.rank)
     offsets = (
         activation_buffer.data_ptr() if activation_buffer is not None else 0,
-        cutlass.Int64(activation_buffer.nbytes if activation_buffer is not None else 0),
+        cutlass.Int64(_tm_range_bytes(activation_buffer) if activation_buffer is not None else 0),
         from_dlpack(dy_offset.detach(), assumed_align=8),
         from_dlpack(x_offset.detach(), assumed_align=8),
         from_dlpack(dummy_offset, assumed_align=8),
@@ -1675,7 +1695,7 @@ def dist_grouped_gemm_dgrad_swiglu_bwd_combine(  # noqa: C901 -- source fused la
                 "activation_buffer must be aligned contiguous uint8 storage"
             )
         for name, offset in (("grad_h2", grad_h2), ("h1", h1), ("grad_h1", grad_h1)):
-            if offset.shape != (1,) or not offset.is_contiguous():
+            if offset.shape not in ((1,), (2,)) or not offset.is_contiguous():
                 raise ValueError(f"{name} must be a contiguous int64[1] byte offset")
         if activation_buffer.device != w.device:
             raise ValueError("activation_buffer and w must share a device")

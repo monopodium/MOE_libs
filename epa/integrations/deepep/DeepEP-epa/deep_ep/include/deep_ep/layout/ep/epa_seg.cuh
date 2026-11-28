@@ -1,14 +1,14 @@
 #pragma once
 
-// EPArena segment (expanded layout, no CPU sync): recv_x is one contiguous region of C rows
-// at the tail of the EP buffer, and y is leased into the same rows by the GEMMs. Rows of this
-// call beyond C go to ranges borrowed from the unused tail of other GPUs' segments: in
-// dispatch's notify block every GPU publishes its own end (epoch-stamped), and a GPU whose
-// rows exceed C claims [own_end, C) ranges of the lenders with one CAS each. The copy
-// epilogue writes rows >= C there, and combine reads them back through the same table.
+// EPArena segment (expanded layout, no CPU sync): recv_x is kept in pages of P rows (P =
+// expert_alignment) at the tail of the EP buffer, and y is leased into the same pages by GEMM 2.
+// Each expert keeps its pages across calls; a page table maps every logical tile (P rows of
+// the expanded layout) to its page. Tiles past this GPU's pages use pages that other GPUs lend
+// this call. The dispatch notify block builds the table, the copy epilogue writes rows through
+// it, the GEMMs read and write through it, and combine reads y through it.
 //
-// The header format and the row lookup belong to EPArena (epa/segment.cuh), so a GEMM can read
-// the same rows through epa::RowPull (epa/row_pull.cuh) without knowing DeepEP.
+// The header format, the tables and the row lookup belong to EPArena (epa/segment.cuh), so a
+// GEMM can read the same rows (epa::RowPull, or a page map) without knowing DeepEP.
 #include <epa/segment.cuh>
 
 namespace deep_ep::layout {

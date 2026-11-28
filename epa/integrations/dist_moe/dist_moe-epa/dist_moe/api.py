@@ -105,6 +105,9 @@ __all__ = [
 logger = logging.getLogger(__name__)
 _MEMORY_ALIGNMENT = 128
 _EPA_DEBUG = bool(__import__('os').environ.get('DISTMOE_EPA_DEBUG'))
+_EPA_ALIGN = bool(int(__import__('os').environ.get('DISTMOE_EPA_ALIGN', '0')))
+# debug: one-round frames hold their expert groups in reverse order (kernels must use the tile maps)
+_EPA_TM_REVERSE = bool(int(__import__('os').environ.get('DISTMOE_TM_REVERSE', '0')))
 _CUDA_LARGE_POOL_MIN_ALLOC_BYTES = 10 * 1024**2
 _CUDA_LARGE_POOL_BUFFER_BYTES = 20 * 1024**2
 
@@ -368,11 +371,18 @@ class EpaConfig:
             plus saved state). It replaces ``activation_slot_bytes`` and
             ``activation_slot_capacity_factor``.
         lean: Allow the lean backward layout (off: split into rounds at once).
+        host_fallback: The last resort, in pinned host memory the GPU reads and writes directly
+            (needs tile-mapped frames, DISTMOE_EPA_ALIGN=1): a call whose frame gets less than a
+            window on the GPU runs its rounds in a host frame of one window, and a checkpoint
+            without a run of GPU pages goes on a host stack. ``pool_bytes`` may then be below the
+            frame reserve (down to the communication buffers alone): no routing and no pool size
+            fails, the calls that do not fit only run slower.
     """
 
     window_factor: float = 2.0
     pool_bytes: int | None = None
     lean: bool = True
+    host_fallback: bool = False
 
     def __post_init__(self) -> None:
         if not self.window_factor > 0:
@@ -867,10 +877,24 @@ def _epa_pull_rows(*args, **kwargs) -> None:
     pull_rows(*args, **kwargs)
 
 
+# EPArena: expert groups padded to the frame tensors' tile (rows, a power of two; kernels/_tile_map.py)
+EPA_M_ALIGN = int(__import__('os').environ.get('DISTMOE_EPA_TILE', '16'))
+
+
+def _epa_m(config: Config) -> int | None:
+    """Routing row multiple: the tile when EPArena pads expert groups to the pool tile (env
+    DISTMOE_EPA_ALIGN=1; bitwise equal to upstream, but 1-4.5% slower from the pad rows), else none."""
+    if config.epa is None or config.block_scaled is not None or not _EPA_ALIGN:
+        return None
+    return EPA_M_ALIGN
+
+
 def _epa_window_rows(config: Config, ep_size: int) -> int:
     """Rows the EPArena frame always holds: the scratch reserve is sized for them
-    (``_model_config`` uses ``epa.window_factor``), so it is the rounds' min window."""
-    return _model_config(config, ep_size=ep_size).max_recv_tokens
+    (``_model_config`` uses ``epa.window_factor``), so it is the rounds' min window
+    (a multiple of the tile)."""
+    rows = _model_config(config, ep_size=ep_size).max_recv_tokens
+    return rows if _epa_m(config) is None else max(EPA_M_ALIGN, rows // EPA_M_ALIGN * EPA_M_ALIGN)
 
 
 class _EpaRounds:
@@ -886,8 +910,9 @@ class _EpaRounds:
     Without EPArena: one round over every row, no gate.
     """
 
-    def __init__(self, num_rounds, plan, keep_1, counts_E, rows_1=None, min_window=1, window_1=None):
+    def __init__(self, num_rounds, plan, keep_1, counts_E, rows_1=None, min_window=1, window_1=None, pool=None):
         self.num_rounds, self.plan, self.keep_1, self.counts_E = num_rounds, plan, keep_1, counts_E
+        self.pool = pool   # EPArena two-table pool: round slices of pointer tables go to its scratch
         self.rows_all_1, self.min_window = rows_1, min_window
         self.capturing = torch.cuda.is_current_stream_capturing()
         self._rest = None
@@ -900,22 +925,53 @@ class _EpaRounds:
             self._host_ready.record()
 
     @classmethod
-    def of(cls, context, counts_E, frame_rows_1, need_recompute_1, rows_1):
+    def of(cls, context, counts_E, frame_rows_1, need_recompute_1, rows_1, num_tokens=None):
         if frame_rows_1 is None:
             return cls(1, None, None, counts_E)
         from ._epa import Rounds
 
+        # rows a GPU can receive in this call: every GPU sends at most T * K routes (T is the same on
+        # every GPU), plus group padding. A small call (decode) then has one round and no IF nodes.
+        max_rows = context.memory_plan.total_scratch_capacity_rows
+        if num_tokens is not None:
+            world = dist.get_world_size(context.group)
+            m = _epa_m(context.config)
+            pad = (m - 1) * (context.config.num_experts // world) if m else 0
+            max_rows = min(max_rows, world * int(num_tokens) * context.config.top_k + pad)
+        tp = getattr(context.activation_buffer, "ttp", None)
+        win = getattr(tp, "window_rows", None)   # host fallback: the window the pool holds
         rounds = Rounds(
-            max_rows=context.memory_plan.total_scratch_capacity_rows,
-            min_window=_epa_window_rows(context.config, dist.get_world_size(context.group)),
+            max_rows=max_rows,
+            min_window=win if win else _epa_window_rows(context.config, dist.get_world_size(context.group)),
         )
         # tensors saved in the slot (save mode) hold every row: they move with the round
-        keep_1 = torch.logical_not(need_recompute_1).to(torch.int64)
+        if context.config.inference:   # nothing is saved: a constant zero, no kernels
+            keep_1 = context.__dict__.get('_epa_zero_1')
+            if keep_1 is None:
+                keep_1 = context.__dict__['_epa_zero_1'] = torch.zeros(1, dtype=torch.int64, device=counts_E.device)
+        else:
+            keep_1 = torch.logical_not(need_recompute_1).to(torch.int64)
         return cls(rounds.num_rounds, rounds.plan(counts_E, frame_rows_1), keep_1, counts_E,
-                   rows_1, rounds.min_window, frame_rows_1)
+                   rows_1, rounds.min_window, frame_rows_1,
+                   pool=getattr(context.activation_buffer, "ttp", None))
 
     def rest(self):
-        """Rounds after round 0 to launch (call after launching round 0)."""
+        """Rounds after round 0 to launch (call after launching round 0). Under capture the IF
+        nodes of rounds 1.. nest (round c's body holds round c + 1's), so when round 1 is empty
+        one predicate is read; the generator closes them when the loop over rounds ends."""
+        if self.capturing and self.plan is not None and self.num_rounds > 1:
+            return self._nested(range(1, self.num_rounds))
+        return self._rest_list()
+
+    def _nested(self, cs):
+        self._open = 0
+        yield from cs
+        graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+        for _ in range(self._open):
+            graph.end_capture_to_conditional_node()
+        self._open = 0
+
+    def _rest_list(self):
         if self._rest is None:
             if self.plan is None or self.num_rounds == 1:
                 self._rest = []
@@ -938,12 +994,14 @@ class _EpaRounds:
         if self.plan is None or self.num_rounds == 1:
             yield False
         elif self.capturing:
-            from ._epa import round_if
-
-            with round_if(self.plan.rows_1(1)):
+            graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+            graph.begin_capture_to_if_node(self.plan.nonempty[1:2])
+            try:
                 yield True
+            finally:
+                graph.end_capture_to_conditional_node()
         else:
-            yield len(self.rest()) > 0
+            yield len(self._rest_list()) > 0
 
     def counts(self, c):
         return self.counts_E if self.plan is None else self.plan.counts[c]
@@ -952,13 +1010,19 @@ class _EpaRounds:
         return all_rows_1 if self.plan is None else self.plan.rows_1(c)
 
     def slice(self, table, c):
-        return table if self.plan is None else self.plan.slice(table, c)
+        if self.plan is None:
+            return table
+        out = None if self.pool is None or c == 0 else self.pool.round_slice(table)
+        return self.plan.slice(table, c, out=out)
 
     def at(self, offset_1, c, row_elements, saved):
         """Byte offset of round c's rows (BF16); frame tensors do not move."""
         if self.plan is None or c == 0 or not saved:
             return offset_1
-        return offset_1 + self.plan.start[c : c + 1] * (2 * row_elements) * self.keep_1
+        shift = self.plan.start[c : c + 1] * (2 * row_elements) * self.keep_1
+        if offset_1.numel() == 2:   # [offset, tile map]: only the offset moves
+            shift = torch.nn.functional.pad(shift, (0, 1))
+        return offset_1 + shift
 
     @contextlib.contextmanager
     def gate(self, c):
@@ -969,10 +1033,11 @@ class _EpaRounds:
         if not self.capturing:
             yield self.plan.rows_1(c)
             return
-        from ._epa import round_if
-
-        with round_if(self.plan.rows_1(c)):
-            yield None
+        # left open: rest() closes the nested IF nodes after the last round
+        graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+        graph.begin_capture_to_if_node(self.plan.nonempty[c : c + 1])
+        self._open += 1
+        yield None
 
 
 def _model_config(
@@ -1016,6 +1081,8 @@ def _model_config(
             ),
         )
         routing_m_multiple = 128
+    if _epa_m(config) is not None:
+        routing_m_multiple = EPA_M_ALIGN   # EPArena: padded groups
 
     return ModelConfig(
         dtype=torch.bfloat16,
@@ -1210,7 +1277,12 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
                 // _MEMORY_ALIGNMENT
                 * _MEMORY_ALIGNMENT
             )
-            if selected_slot_bytes < minimum_slot_bytes:
+            if selected_slot_bytes < minimum_slot_bytes and config.epa.host_fallback:
+                # below the frame reserve: no saved state beyond what fits; the frames and
+                # checkpoints the GPU cannot hold go to host memory
+                selected_slot_bytes = max(0, selected_slot_bytes)
+                device_scratch = config.epa.pool_bytes - num_slots * selected_slot_bytes
+            elif selected_slot_bytes < minimum_slot_bytes:
                 raise ValueError(
                     f"EpaConfig.pool_bytes={config.epa.pool_bytes} is below the "
                     f"minimum {device_scratch + num_slots * minimum_slot_bytes} bytes "
@@ -1538,6 +1610,11 @@ class Context:
             raise RuntimeError("distributed MoE context is closed")
         if self.activation_buffer is not None:
             self.activation_buffer.reset()
+            ttp_pool = getattr(self.activation_buffer, "ttp", None)
+            if ttp_pool is not None:
+                ab = self.activation_buffer
+                ttp_pool.reset(ttp_pool.shape(ab.model_config, ab.ttp_slot_pages, ab.ttp_lean))
+                ttp_pool.reset_tables()
 
     def select_activation_slot(
         self,
@@ -1784,6 +1861,100 @@ def _create_comm_buffers(
     return buffers
 
 
+_EPA_DEBUG_DECISIONS = bool(os.environ.get('EPA_DEBUG_DECISIONS'))
+
+
+def _ttp_on(config: Config) -> bool:
+    return config.epa is not None
+
+
+def _create_ttp_pool(config: Config, plan: MemoryPlan, group: dist.ProcessGroup, device: torch.device):
+    """The context's EPArena two-table pool (_ttp_pool.py) and the communication buffers in it."""
+    from ._buffers import (
+        _ROUTING_HEADER_INT16_ELEMENTS,
+        SymmetricMemoryBuffer,
+        _CommunicationBuffers,
+        _routing_token_count_view,
+    )
+    from ._ttp_pool import TtpPool
+
+    T, K, D = config.max_num_local_input_tokens, config.top_k, config.hidden_dim
+    shapes = {
+        "routing": ((_ROUTING_HEADER_INT16_ELEMENTS + T * K,), torch.int16),
+        "dispatch": ((T, K + 1, D), torch.bfloat16),
+        "combine": ((T, K, D), torch.bfloat16),
+    }
+    fixed = {name: math.prod(shape) * dtype.itemsize for name, (shape, dtype) in shapes.items()}
+    # routing tables: each layer's (read by its backward) and one call's scratch
+    from ._routing_metadata import routing_workspace_bytes
+    kept, tmp = routing_workspace_bytes(
+        world_size=dist.get_world_size(group), num_tokens=T, topk=K, num_experts=config.num_experts,
+        max_num_recv_tokens=plan.total_scratch_capacity_rows, m_multiple_of=_epa_m(config),
+    )
+    # at least one: a forward no backward consumes (inference) gives its table back at the end of the call
+    num_tables = max(1, config.num_activation_slots * config.max_moe_layers_per_activation_slot)
+    fixed.update({f"ptrs{i}": kept for i in range(num_tables)})
+    fixed["route_tmp"] = max(tmp, 3 * (kept // 3 + 256))   # also: recompute pointers + 2 round slices
+    HD, FD = config.hidden_dim * 2, config.intermediate_dim * 2
+    aligned = _epa_m(config) is not None
+    pool = TtpPool(group, device, fixed, plan.total_device_buffer_bytes,
+                   num_slots=config.num_activation_slots, num_layers=config.max_moe_layers_per_activation_slot,
+                   frame_rows=dict(xg=HD, h1=2 * FD, h2=FD, gh2=FD, gh3=HD, gh1=2 * FD) if aligned else None,
+                   max_rows=plan.total_scratch_capacity_rows, tile_rows=EPA_M_ALIGN)
+    pool.tables = [f"ptrs{i}" for i in range(num_tables)]
+    pool.align = _epa_m(config) is not None
+    pool.reset_tables()
+    if config.epa.host_fallback:
+        if not aligned:
+            raise ValueError("EpaConfig.host_fallback needs tile-mapped frames (DISTMOE_EPA_ALIGN=1)")
+        ep = dist.get_world_size(group)
+        min_tiles = _epa_window_rows(config, ep) // EPA_M_ALIGN
+        x_pages = -(-(-(-T * HD // 128) * 128) // (2 << 20))
+        slots = max(1, config.num_activation_slots)
+        # every checkpoint of every slot, in recompute mode, plus a slot's saved state (save mode
+        # is chosen only while a slot's state fits its pages)
+        ck_pages = slots * (config.max_moe_layers_per_activation_slot * x_pages
+                            + plan.activation_slot_bytes // (2 << 20))
+        # Three tiers, by what the pool's activation pages hold (rows of the full backward layout,
+        # 2 HD + 5 FD bytes, in tiles; a tile of slack per tensor):
+        #   A  a window: as without the fallback; host memory only takes what fragmentation leaves out
+        #   B  less, but at least max_rows / EPA_HOST_MAX_ROUNDS rows: checkpoints go to host memory
+        #      first (one bulk write in forward, one read in backward) and the pool is all frame, with
+        #      a smaller window (more rounds, all on the GPU)
+        #   C  even less: frames in host memory too (the GPU's GEMMs read it over the host link)
+        tile_b = EPA_M_ALIGN * (2 * HD + 5 * FD)
+        fit_tiles = max(0, (plan.total_device_buffer_bytes - 6 * EPA_M_ALIGN * 2 * max(HD, 2 * FD)) // tile_b)
+        max_rounds = int(__import__('os').environ.get('EPA_HOST_MAX_ROUNDS', '64'))
+        floor_tiles = -(-plan.total_scratch_capacity_rows // max_rounds // EPA_M_ALIGN)
+        if fit_tiles >= min_tiles:
+            pool.enable_host(min_tiles, min_tiles, ck_pages, 2 * HD + 5 * FD, False, 'A')
+        elif fit_tiles >= floor_tiles:
+            pool.enable_host(fit_tiles, fit_tiles, ck_pages, 2 * HD + 5 * FD, True, 'B')
+        else:
+            pool.enable_host(min_tiles, min_tiles, ck_pages, 2 * HD + 5 * FD, True, 'C')
+
+    def buf(name):
+        shape, dtype = shapes[name]
+        hdl = pool.symmetric(name, fixed[name])
+        return SymmetricMemoryBuffer(
+            hdl=hdl,
+            buffer_ptrs_tensor=torch.tensor(hdl.buffer_ptrs, dtype=torch.int64, device=device),
+            signal_pad_ptrs_tensor=torch.tensor(hdl.signal_pad_ptrs, dtype=torch.int64, device=device),
+            shape=shape, dtype=dtype, group=group,
+        )
+
+    buffers = _CommunicationBuffers._from_buffers(routing=buf("routing"), dispatch=buf("dispatch"), combine=buf("combine"))
+    _routing_token_count_view(buffers.routing, buffers.routing.hdl.rank).zero_()
+    pool.pool.bytes_tensor(pool.obj["signals"]).zero_()
+    # The NVLS barrier's 32 flags (128 bytes) are the one allocation outside the pool: a multicast
+    # object binds VMM memory, and the pool is one cudaMalloc shared over CUDA IPC. Without NVLS the
+    # barrier falls back to the signal pads in the pool (about 30 us slower per barrier).
+    initialize_multimem_barrier_workspace(group, device, emulate_peer_buffers=False)
+    torch.cuda.synchronize(device)
+    dist.barrier(group)
+    return pool, buffers
+
+
 def create_context(  # noqa: C901
     *,
     group: dist.ProcessGroup,
@@ -1858,12 +2029,16 @@ def create_context(  # noqa: C901
                 device_scratch_bytes=plan.vmm_device_scratch_section_bytes,
                 device=device,
             )
-        buffers = _create_comm_buffers(
-            config,
-            group,
-            device,
-            emulate_peer_buffers,
-        )
+        if _ttp_on(config):
+            ttp_pool, buffers = _create_ttp_pool(config, plan, group, device)
+        else:
+            ttp_pool = None
+            buffers = _create_comm_buffers(
+                config,
+                group,
+                device,
+                emulate_peer_buffers,
+            )
     except BaseException:
         _close_vmm_prefetch(vmm_prefetch)
         if uses_vmm:
@@ -1903,6 +2078,19 @@ def create_context(  # noqa: C901
             assert device.index is not None
             _finish_vmm_device_teardown(device.index)
             raise
+    elif ttp_pool is not None:
+        # the activation base is the pool base: the planner's offsets count from it
+        activation_buffer = ActivationBuffer.create_from_buffer(
+            buffer=ttp_pool.pages_u8(),
+            ep_size=world_size,
+            scratch_mem_size_in_bytes=plan.device_scratch_bytes,
+            num_activation_slots=config.num_activation_slots,
+            num_moe_layers=config.max_moe_layers_per_activation_slot,
+            inference_mode=config.inference,
+        )
+        activation_buffer.ttp = ttp_pool
+        activation_buffer.ttp_slot_pages = plan.activation_slot_bytes // (2 << 20)
+        activation_buffer.ttp_lean = config.epa.lean
     else:
         activation_buffer = ActivationBuffer.create(
             total_size_in_bytes=plan.total_device_buffer_bytes,
@@ -2241,6 +2429,9 @@ class _Bf16Autograd(torch.autograd.Function):
                 generate_bwd_gather_ptrs=not scratch_only,
                 use_low_latency=config.inference,
                 max_num_recv_tokens=context.memory_plan.total_scratch_capacity_rows,
+                alloc=(None if getattr(activation_buffer, "ttp", None) is None
+                       else activation_buffer.ttp.routing_alloc()),
+                m_multiple_of=_epa_m(config),
             )
 
         num_recv_rows_1 = routing.num_tokens_per_rank[
@@ -2252,7 +2443,8 @@ class _Bf16Autograd(torch.autograd.Function):
             num_local_input_tokens=num_local_input_tokens,
         )
         epa_on = config.epa is not None
-        validate_buffer_capacity(
+        if not (epa_on and config.epa.host_fallback):   # host fallback: what the pool lacks is in host memory
+          validate_buffer_capacity(
             buffer_size=activation_buffer.buffer.numel(),
             model_config=model_config,
             num_activation_slots=(
@@ -2262,6 +2454,8 @@ class _Bf16Autograd(torch.autograd.Function):
         num_recv_rows_per_rank_R = (
             torch.empty_like(routing.num_tokens_per_rank) if save_for_backward else None
         )
+        if _EPA_TM_REVERSE and getattr(activation_buffer, "ttp", None) is not None:
+            activation_buffer.ttp.rev_groups = routing.num_tokens_per_local_experts.to(torch.int64)
         forward_plan = get_forward_plan(
             num_recv_tokens=num_recv_rows_1,
             num_recv_tokens_per_rank=routing.num_tokens_per_rank,
@@ -2272,7 +2466,6 @@ class _Bf16Autograd(torch.autograd.Function):
             inference_mode=config.inference,
             num_recv_tokens_per_rank_snapshot=num_recv_rows_per_rank_R,
             scratch_only=scratch_only,
-            frame=epa_on,
         )
         estimated_num_recv_rows = max(1, num_local_input_tokens * context.top_k)
         fprop_config = _bf16_compute_config(
@@ -2314,13 +2507,19 @@ class _Bf16Autograd(torch.autograd.Function):
             # frame tensors are the same for every round.
             rounds = _EpaRounds.of(context, routing.num_tokens_per_local_experts,
                                    forward_plan.frame_rows if epa_on else None,
-                                   forward_plan.need_recompute, num_recv_rows_1)
+                                   forward_plan.need_recompute, num_recv_rows_1,
+                                   num_tokens=num_local_input_tokens)
+            if _EPA_DEBUG_DECISIONS:   # debug: per call (recompute, frame rows, received rows)
+                context.__dict__.setdefault('_dbg', []).append(
+                    (forward_plan.need_recompute.clone(),
+                     forward_plan.frame_rows.clone() if epa_on else None, num_recv_rows_1.clone()))
             for c in rounds.order():
                 with rounds.gate(c) as run_1:
                     r_xg = rounds.at(forward_plan.x_gathered_offset, c, context.hidden_dim, saved=True)
                     r_h1 = rounds.at(forward_plan.h1_offset, c, 2 * w2_EDF.shape[2], saved=True)
                     r_h2 = forward_plan.h2_offset
                     dist_grouped_gemm_fprop_dispatch(
+                        m_multiple_of=_epa_m(config),
                         x=x_TD,
                         w=w13_EFD,
                         num_tokens_per_local_expert=rounds.counts(c),
@@ -2361,6 +2560,7 @@ class _Bf16Autograd(torch.autograd.Function):
                             clip_limit=options.swiglu_clip_limit,
                         )
                     h3_MD = dist_grouped_gemm_fprop_combine(
+                        m_multiple_of=_epa_m(config),
                         x=r_h2,
                         w=w2_EDF,
                         num_tokens_per_local_expert=rounds.counts(c),
@@ -2394,6 +2594,8 @@ class _Bf16Autograd(torch.autograd.Function):
         )
 
         if not save_for_backward:
+            if getattr(activation_buffer, "ttp", None) is not None:
+                activation_buffer.ttp.give_back_last_table()
             ctx.mark_non_differentiable(output_TD)
             return output_TD
 
@@ -2502,6 +2704,9 @@ class _Bf16Autograd(torch.autograd.Function):
             activation_slot_id_1,
             postprocess_context,
         ) = ctx.saved_tensors
+        if getattr(activation_buffer, "ttp", None) is not None:
+            # this layer's routing tables: free for a later forward (its kernels run after this backward)
+            activation_buffer.ttp.give_back_table(num_recv_rows_per_local_expert_E)
         if options.weights_preprocess_fn is not None:
             w13_EFD = options.weights_preprocess_fn(w13_source)
             w2_EDF = options.weights_preprocess_fn(w2_source)
@@ -2558,6 +2763,7 @@ class _Bf16Autograd(torch.autograd.Function):
         # 2. Rebuild typed plan views from saved scalar offsets, then let the
         # device planner choose saved versus recomputed intermediates without
         # changing the captured launch topology.
+        epa_on = config.epa is not None
         forward_plan = ForwardPlan(
             need_recompute=need_recompute,
             x_offset=x_offset,
@@ -2567,14 +2773,14 @@ class _Bf16Autograd(torch.autograd.Function):
             h3_offset=h3_offset,
             activation_slot_id_1=activation_slot_id_1,
         )
-        epa_on = config.epa is not None
+        if _EPA_TM_REVERSE and getattr(activation_buffer, "ttp", None) is not None:
+            activation_buffer.ttp.rev_groups = num_recv_rows_per_local_expert_E.to(torch.int64)
         backward_plan = get_backward_plan(
             num_recv_tokens=num_recv_rows_1,
             num_recv_tokens_per_rank=num_recv_rows_per_rank_R,
             forward_plan=forward_plan,
             buffer_status=activation_buffer,
             model_config=ctx.model_config,
-            frame=epa_on,
             lean=epa_on and config.epa.lean,
         )
         if epa_on and _EPA_DEBUG and not torch.cuda.is_current_stream_capturing():
@@ -2607,6 +2813,7 @@ class _Bf16Autograd(torch.autograd.Function):
             backward_plan.frame_rows if epa_on else None,
             need_recompute,
             num_recv_rows_1,
+            num_tokens=num_local_input_tokens,
         )
         feature_dim = w2_EDF.shape[2]
         if epa_on:
@@ -2617,7 +2824,14 @@ class _Bf16Autograd(torch.autograd.Function):
             dispatch_local_TD = buffers.dispatch.local().view(-1, context.hidden_dim)[
                 routes : routes + num_local_input_tokens
             ]
-            recompute_gather_ptrs_M = dispatch_fwd_gather_ptrs_M + routes * context.hidden_dim * 2
+            if getattr(activation_buffer, "ttp", None) is not None:
+                # pad rows keep their 0 sentinel (gather a zero row)
+                recompute_gather_ptrs_M = activation_buffer.ttp.scratch_table(dispatch_fwd_gather_ptrs_M, 0)
+                torch.add(dispatch_fwd_gather_ptrs_M, routes * context.hidden_dim * 2, out=recompute_gather_ptrs_M)
+                if _epa_m(config) is not None:
+                    recompute_gather_ptrs_M.masked_fill_(dispatch_fwd_gather_ptrs_M == 0, 0)
+            else:
+                recompute_gather_ptrs_M = dispatch_fwd_gather_ptrs_M + routes * context.hidden_dim * 2
         else:
             dispatch_local_TD = buffers.dispatch.hdl.get_buffer(
                 buffers.dispatch.hdl.rank,
@@ -2630,6 +2844,7 @@ class _Bf16Autograd(torch.autograd.Function):
             """FC13 + SwiGLU of round c: x_gathered and H1 (if recomputing), H2 always."""
             cond = need_recompute if run_1 is None else run_1 * need_recompute.to(torch.int32)
             dist_grouped_gemm_fprop_dispatch(
+                m_multiple_of=_epa_m(config),
                 x=x_offset,
                 w=w13_EFD,
                 num_tokens_per_local_expert=rounds.counts(c),
@@ -2666,6 +2881,7 @@ class _Bf16Autograd(torch.autograd.Function):
             """FC2 of round c: route outputs H3 into the owners' combine buffers."""
             cond = need_recompute if run_1 is None else run_1 * need_recompute.to(torch.int32)
             return dist_grouped_gemm_fprop_combine(
+                m_multiple_of=_epa_m(config),
                 x=backward_plan.h2_offset,
                 w=w2_EDF,
                 num_tokens_per_local_expert=rounds.counts(c),
@@ -2795,6 +3011,7 @@ class _Bf16Autograd(torch.autograd.Function):
                         backward_plan.x_gathered_offset, c, context.hidden_dim, saved=True
                     )
                     dist_grouped_gemm_dgrad_dispatch(
+                        has_padding_sentinels=_epa_m(config) is not None,
                         dy=grad_h3_MD,
                         w=w2_EDF,
                         num_tokens_per_local_expert=counts_E,
@@ -2834,6 +3051,7 @@ class _Bf16Autograd(torch.autograd.Function):
                             context.hidden_dim * 2,
                             run_1=lean_1,
                             num_programs=config.num_sms,
+                            tile_rows=EPA_M_ALIGN,
                         )
                     if rounds.num_rounds == 1:   # upstream order: W2 done before W13 starts
                         grad_w2_EDF = _postprocess_wgrad(
@@ -2845,6 +3063,7 @@ class _Bf16Autograd(torch.autograd.Function):
                     # grad_H1. Fusion writes grad_H1 into that same planned destination.
                     if fused_swiglu_backward:
                         grad_x_TKD, _ = dist_grouped_gemm_dgrad_swiglu_bwd_combine(
+                            has_padding_sentinels=_epa_m(config) is not None,
                             grad_h2=backward_plan.grad_h2_offset,
                             h1=h1_c,
                             w=w13_EFD,
@@ -2878,6 +3097,7 @@ class _Bf16Autograd(torch.autograd.Function):
                             dtype=w2_EDF.dtype,
                         )
                         grad_x_TKD = dist_grouped_gemm_dgrad_combine(
+                            has_padding_sentinels=_epa_m(config) is not None,
                             dy=backward_plan.grad_h1_offset,
                             w=w13_EFD,
                             num_tokens_per_local_expert=counts_E,

@@ -10,6 +10,7 @@
 
 #include <deep_ep/impls/ep/combine_utils.cuh>
 #include <deep_ep/layout/ep/epa_seg.cuh>
+#include <deep_ep/layout/ep/epa_ttp.cuh>
 
 
 namespace deep_ep::ep {
@@ -37,8 +38,19 @@ combine_impl(nv_bfloat16* x,
              int num_reduced_tokens,
              int* epa_seg = nullptr) {   // EPArena segment header (layout/ep/epa_seg.cuh): rows >= C are borrowed
     // Address of row `slot` of x (a borrowed row of the EPArena segment is on another GPU)
+    const auto* ttp = layout::EPATTP::from(epa_seg);
+    const auto seg_view = ::epa::SegmentView(ttp == nullptr ? epa_seg : nullptr);   // header read once
     const auto x_row = [=](const int& slot) -> void* {
-        if (epa_seg != nullptr) return layout::EPASeg{epa_seg}.row(slot, x, kHidden * sizeof(nv_bfloat16));
+        if (ttp != nullptr) {   // EPArena two-table pool: y_b's tile for a borrowed row, else y's
+            void* p = ttp->y_row(slot, kHidden * sizeof(nv_bfloat16));
+            return p != nullptr ? p : static_cast<void*>(x);
+        }
+        if (seg_view.enabled()) {
+            // A row that found no page (the whole node was short; counted in the header's [6]) was
+            // never written: read page 0 instead of a null address, so the run ends and reports it
+            void* p = seg_view.row(slot, x, kHidden * sizeof(nv_bfloat16));
+            return p != nullptr ? p : static_cast<void*>(x);
+        }
         return math::advance_ptr(x, static_cast<int64_t>(slot) * (kHidden * sizeof(nv_bfloat16)));
     };
     // Utils

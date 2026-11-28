@@ -11,6 +11,7 @@
 #include <deep_ep/layout/ep/epa.cuh>
 #include <deep_ep/layout/ep/epa_out.cuh>
 #include <deep_ep/layout/ep/epa_seg.cuh>
+#include <deep_ep/layout/ep/epa_ttp.cuh>
 #include <deep_ep/layout/ep/token.cuh>
 #include <deep_ep/layout/ep/workspace.cuh>
 
@@ -28,7 +29,6 @@ template <bool kIsScaleupNVLink,
           int kNumExperts, int kNumTopk, int kExpertAlignment,
           int kNumQPs, int64_t kNumTimeoutCycles,
           int kEPACap, int kEPAPool, int64_t kEPATables,   // EPArena: tier-1 slots per source (-1: upstream layout), tier-2 pool rows
-          int kEPAOutP, int kEPAOutPages,                  // paged expanded output (epa_out.cuh); 0: off
           int kNumNotifyThreads = kNumNotifyWarps * 32,
           int kNumDispatchThreads = kNumDispatchWarps * 32,
           int kNumThreads = kNumNotifyThreads + kNumDispatchThreads,
@@ -46,7 +46,7 @@ dispatch_impl(
     const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window, void* buffer,
     void* workspace, void* mapped_host_workspace,
     const int rank_idx,
-    int* epa_out_meta, char* epa_out_arena
+    int* epa_seg   // EPArena segment header (epa/segment.cuh), or nullptr
 ) {
     constexpr int kNumExpertsPerRank = kNumExperts / kNumRanks;
     EP_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
@@ -281,322 +281,127 @@ dispatch_impl(
             }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
 
-            // EPArena segment (layout/ep/epa_seg.cuh): publish this GPU's end, then claim the rows
-            // beyond C from the lenders' tails (thread 0; lenders never wait, so no cycle)
-            if constexpr (kEPAOutP == 0) {
-                if (epa_out_meta != nullptr and thread_idx == 0) {
-                    using sys_int = cuda::atomic_ref<int, cuda::thread_scope_system>;
-                    int* hd = epa_out_meta;
-                    const auto seg = layout::EPASeg{hd};
+            // EPArena two-table pool (epa/ttp.cuh): one warp runs this call's placement:
+            // begin_epoch, place recv_x (up to the local budget), lend what this GPU does not need
+            // this call, borrow the tiles past the budget (no CPU sync; lenders never wait)
+            if (const auto* ttp = layout::EPATTP::from(epa_seg); ttp != nullptr) {
+                namespace tt = ::epa::ttp;
+                EP_DEVICE_ASSERT(kExpertAlignment == 128);
+                if (thread_idx < 32) {
+                    int total = 0;
+                    for (int i = lane_idx; i < kNumExpertsPerRank; i += 32) total += expert_count[i];
+                    total = __reduce_add_sync(0xffffffff, total);
+                    const auto pool = ttp->pool;
+                    const int n_total = total / kExpertAlignment;
+                    const int n_loc = min(n_total, ttp->local_tiles);
+                    if (ttp->pre_prog != nullptr) tt::rt::run_program(pool, ttp->pre_prog, ttp->out, ttp->tiles);
+                    tt::rt::begin_epoch(pool);
+                    const int64_t miss = tt::rt::place(pool, ttp->recv_x, n_loc, tt::sources(tt::kSrcFree));
+                    // keep what h and a of the local tiles need beyond the donated EP pages, plus a margin
+                    const int free_now = *reinterpret_cast<volatile int*>(&pool.hd()->free_count);
+                    const int need = max(0, (n_loc + 1) / 2 + (n_loc + 3) / 4 + 2 - ttp->donate_pages) + ttp->margin;
+                    const int64_t lent = tt::rt::lend(pool, max(0, free_now - need));
+                    const int64_t miss_b = tt::rt::borrow(pool, ttp->recv_x, n_loc, n_total - n_loc);
+                    if (lane_idx == 0) {
+                        ttp->out[0] = n_loc, ttp->out[1] = n_total, ttp->out[2] = static_cast<int>(miss + miss_b);
+                        ttp->out[3] = total, ttp->out[4] = static_cast<int>(lent);
+                    }
+                    __threadfence_system();
+                    __syncwarp();
+                    if (ttp->post_prog != nullptr) tt::rt::run_program(pool, ttp->post_prog, ttp->out, ttp->tiles);
+                }
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+            }
+            // EPArena segment (epa/segment.cuh): pages per expert, then lend the free pages and
+            // borrow the tiles past this GPU's pages (no CPU sync; lenders never wait, so no cycle)
+            else if (epa_seg != nullptr) {
+                using sys_int = cuda::atomic_ref<int, cuda::thread_scope_system>;
+                int* hd = epa_seg;
+                const auto seg = layout::EPASeg{hd};
+                const int P = hd[8], N = hd[9], T = hd[10];
+                int *tp = seg.tile_page(), *held = seg.held(), *et = seg.etable(), *fl = seg.free_list();
+                EP_DEVICE_ASSERT(kExpertAlignment % P == 0 and hd[11] == kNumExpertsPerRank);
+                // Expert e's logical tiles are [first, first + tiles); the ones below N are on this GPU
+                const auto span = [&](const int e, int& first, int& tiles) {
+                    first = 0;
+                    for (int k = 0; k < e; ++ k) first += expert_count[k] / P;
+                    tiles = expert_count[e] / P;
+                };
+                // 1. Give back the pages an expert does not need this call, then take the missing ones
+                for (int e = thread_idx; e < kNumExpertsPerRank; e += kNumNotifyThreads) {
+                    int first, tiles;
+                    span(e, first, tiles);
+                    const int need = max(0, min(tiles, N - first)), h = held[e];
+                    if (h > need) {
+                        const int at = atomicAdd(hd + 14, h - need);
+                        for (int q = need; q < h; ++ q) fl[at + q - need] = et[e * N + q];
+                        held[e] = need;
+                    }
+                }
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                for (int e = thread_idx; e < kNumExpertsPerRank; e += kNumNotifyThreads) {
+                    int first, tiles;
+                    span(e, first, tiles);
+                    const int need = max(0, min(tiles, N - first)), h = held[e];
+                    if (h < need) {
+                        const int at = atomicSub(hd + 14, need - h) - (need - h);
+                        for (int q = h; q < need; ++ q) et[e * N + q] = fl[at + q - h];
+                        held[e] = need;
+                    }
+                    for (int q = 0; q < need; ++ q) tp[first + q] = et[e * N + q];
+                }
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                // 2. Lend: the free pages become this GPU's last tiles [N - free, N)
+                const int free_pages = ptx::ld_volatile<int>(hd + 14);
+                for (int i = thread_idx; i < free_pages; i += kNumNotifyThreads) tp[N - free_pages + i] = fl[i];
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                // 3. Publish, then claim the tiles past N from the lenders in turn (one CAS each)
+                if (thread_idx == 0) {
                     int total = 0;
                     for (int i = 0; i < kNumExpertsPerRank; ++ i) total += expert_count[i];
-                    const int C = hd[0], e = hd[1] + 1, own_end = min(total, C);
-                    hd[5] = total, hd[2] = own_end;
-                    sys_int(hd[3]).store(own_end, cuda::memory_order_relaxed);
+                    const int e = hd[1] + 1, lent_from = (N - free_pages) * P;
+                    hd[5] = total, hd[2] = lent_from;
+                    sys_int(hd[3]).store(lent_from, cuda::memory_order_relaxed);
                     __threadfence_system();
                     sys_int(hd[1]).store(e, cuda::memory_order_release);
-                    const int need = max(0, total - C);
+                    const int want = max(0, min(total / P, T) - N);
                     int got = 0, n = 0;
-                    for (int k = 1; k < kNumRanks and got < need and n < layout::EPASeg::kMaxChunks; ++ k) {
+                    for (int k = 1; k < kNumRanks and got < want and n < layout::EPASeg::kMaxClaims; ++ k) {
                         const int d = (rank_idx + k) % kNumRanks;
                         int* ph = reinterpret_cast<int*>(reinterpret_cast<char*>(seg.bases()[d]) - layout::EPASeg::kHeaderBytes);
                         sys_int pe(ph[1]), pc(ph[3]);
                         while (pe.load(cuda::memory_order_acquire) < e) __nanosleep(64);
                         const int cd = ptx::ld_volatile<int>(ph);
                         int c = pc.load(cuda::memory_order_relaxed), q = 0;
-                        while ((q = min(need - got, cd - c)) > 0 and not pc.compare_exchange_weak(c, c + q, cuda::memory_order_relaxed)) {}
+                        while ((q = min(want - got, (cd - c) / P)) > 0 and not pc.compare_exchange_weak(c, c + q * P, cuda::memory_order_relaxed)) {}
                         if (q > 0) {
-                            int* ch = hd + 16 + 4 * n;
-                            ch[0] = d, ch[1] = C + got, ch[2] = q, ch[3] = c;
+                            hd[16 + 3 * n] = d, hd[17 + 3 * n] = c, hd[18 + 3 * n] = q;
                             ++ n, got += q;
                         }
                     }
-                    hd[4] = n, hd[6] = need - got, hd[7] += got;
-                    __threadfence_system();
-                }
-            }
-
-            // Paged expanded output (layout/ep/epa_out.cuh): sticky pages per local expert;
-            // only the difference to the expert's held pages is taken or given back
-            if constexpr (kEPAOutP != 0) {
-                // kEPAOutP > 0: expanded layout, pages per local expert (aligned expert counts);
-                // kEPAOutP < 0: normal layout, pages per source rank (received token counts).
-                // Each tile holds a recv_x page and a y page. Shared pool (layout/ep/epa.cuh): recv_x
-                // pages from zone A (else B), y pages from zone B; otherwise one output ring, y page = x page
-                namespace eo = layout::epa_out;
-                constexpr bool kNormal = kEPAOutP < 0;
-                constexpr bool kShared = kEPACap < -1 and kEPAPool < 0;
-                constexpr int kP = kNormal ? -kEPAOutP : kEPAOutP;
-                constexpr int N = kEPAOutPages, L = kNormal ? kNumRanks : kNumExpertsPerRank;
-                const int* key_count = kNormal ? rank_count : expert_count;
-                const auto out = layout::EPAOutLayout{epa_out_meta, L, N, kP};
-                const auto ra = kShared ? epa_layout.arena(buffer) : out.arena(epa_out_arena, kNumHiddenBytes);
-                const auto rb = kShared ? epa_layout.arena_b(buffer) : ra;
-                const int na = kShared ? epa_layout.num_pages : 0;
-                const auto give1 = [&](const int page) {   // one page back to its ring
-                    const bool in_b = kShared and page >= na;
-                    const auto r = in_b ? rb : ra;
-                    const auto t0 = eo::dev_ref<unsigned long long>(r.meta()->tail).fetch_add(1, cuda::memory_order_relaxed);
-                    eo::give_slot(r, t0, 0, in_b ? page - na : page);
-                    eo::dev_ref<int>(r.meta()->free_pages).fetch_add(1, cuda::memory_order_release);
-                };
-                const auto give = [&](const int e, const int from, const int to) {   // tiles [from, to) of e
-                    for (int q = from; q < to; ++ q) {
-                        const int px = out.etable()[e * N + q];
-                        out.tile_expert()[px] = -1;
-                        give1(px);
-                        if constexpr (kShared) give1(out.etable_y()[e * N + q]);
-                    }
-                    atomicAdd(out.meta + 6, to - from);
-                };
-                // Peer spill: receive pages first. A short receive page costs one NVLink read (the row stays
-                // in its sender's Home), a borrowed page four transfers, so recv_x / y takes and lending leave
-                // free the pages the receive manager grows this call (zone A first, then B)
-                int floor_a = 0, floor_b = 0;
-                if constexpr (kShared) {
-                    if (out.meta[13] > 0) {
-                        int grow = 0;
-                        for (int src = 0; src < kNumRanks; ++ src)
-                            grow += max(0, (rank_count[src] + epa_layout.rows_per_page - 1) / epa_layout.rows_per_page -
-                                           epa_layout.held(buffer)[src]);
-                        const int free_a = eo::dev_ref<int>(ra.meta()->free_pages).load(cuda::memory_order_relaxed);
-                        floor_a = min(grow, free_a);
-                        floor_b = grow - floor_a + epa_layout.num_pages_b / 16;
-                    }
-                }
-                const auto take_from = [&](const epa::Arena& r, const int base, int* dst, const int n) {
-                    const long long t = eo::try_take(r, n, base == 0 ? floor_a : floor_b);
-                    if (t < 0) return false;
-                    for (int i = 0; i < n; ++ i)
-                        dst[i] = base + eo::page_at(r, static_cast<unsigned long long>(t), i);
-                    return true;
-                };
-                const auto take = [&](const int e, const int h, const int n) {   // n tiles appended at h; false if short
-                    int* dx = out.etable() + e * N + h;
-                    int* dy = out.etable_y() + e * N + h;
-                    if constexpr (kShared) {
-                        if (not take_from(ra, 0, dx, n) and not take_from(rb, na, dx, n)) return false;
-                        if (not take_from(rb, na, dy, n)) {
-                            for (int i = 0; i < n; ++ i) give1(dx[i]);
-                            return false;
-                        }
-                    } else {
-                        if (not take_from(ra, 0, dx, n)) return false;
-                        for (int i = 0; i < n; ++ i) dy[i] = dx[i];
-                    }
-                    atomicAdd(out.meta + 7, n);
-                    return true;
-                };
-                // Peer spill (shared pool, window view set up by the host): take back the pages lent last
-                // call (every borrower finished that call's combine before sending this call's counts)
-                const bool spill = kShared and out.meta[13] > 0;
-                int* lend = kShared ? epa_layout.lend_hdr(buffer) : nullptr;
-                if constexpr (kShared) {
-                    if (spill) {
-                        // Own pages of last call's partly borrowed tiles
-                        const int n_tmp = *out.tmp_n();
-                        for (int i = thread_idx; i < n_tmp; i += kNumNotifyThreads) give1(out.tmp()[i]);
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        if (thread_idx == 0) *out.tmp_n() = 0;
-                        const int n_prev = ptx::ld_volatile<int>(lend + 2);
-                        if (n_prev > 0) {
-                            auto* tk = reinterpret_cast<unsigned long long*>(lend + 4);
-                            if (thread_idx == 0)
-                                *tk = eo::dev_ref<unsigned long long>(rb.meta()->tail).fetch_add(n_prev, cuda::memory_order_relaxed);
-                            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                            const auto tb = *reinterpret_cast<volatile unsigned long long*>(tk);
-                            for (int i = thread_idx; i < n_prev; i += kNumNotifyThreads)
-                                eo::give_slot(rb, tb, i, epa_layout.lend_pages(buffer)[i] - na);
-                            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                            if (thread_idx == 0) {
-                                eo::dev_ref<int>(rb.meta()->free_pages).fetch_add(n_prev, cuda::memory_order_release);
-                                lend[2] = 0;
-                            }
-                            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        }
-                    }
-                }
-                // Pass 1: trim the generous, grow the short (each thread its keys).
-                // Tight pool (under 1/8 free at entry): no slack, trim to the need
-                bool short_any = false;
-                // Peer spill: no slack either, so every page beyond a key's need is free to lend
-                const bool tight = kShared ?
-                    spill or eo::dev_ref<int>(rb.meta()->free_pages).load(cuda::memory_order_relaxed) < epa_layout.num_pages_b / 8 :
-                    eo::dev_ref<int>(ra.meta()->free_pages).load(cuda::memory_order_relaxed) < N / 8;
-                for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                    const int need = (key_count[e] + kP - 1) / kP;
-                    const int slack = tight ? 0 : 1 + need / 8, keep = min(need + slack, N);
-                    int h = out.held_e()[e];
-                    if (h > keep + slack)
-                        give(e, keep, h), h = keep;
-                    if (h < need) {
-                        if (take(e, h, keep - h)) h = keep;
-                        else if (take(e, h, need - h)) h = need;
-                        else short_any = true;
-                    }
-                    out.held_e()[e] = h;
-                }
-                if (short_any) *out.flag() = 1;
-                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                // Pass 2 (rare, pool short): trim every key to its need, then retry the short
-                if (thread_idx == 0) atomicAdd(out.meta + 5, 1);
-                if (*out.flag()) {
-                    if (thread_idx == 0) atomicAdd(out.meta + 10, 1);
-                    for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                        const int need = (key_count[e] + kP - 1) / kP;
-                        const int h = out.held_e()[e];
-                        if (h > need) give(e, need, h), out.held_e()[e] = need;
-                    }
-                    ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                    for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                        const int need = (key_count[e] + kP - 1) / kP;
-                        const int h = out.held_e()[e];
-                        if (h < need) {
-                            if (take(e, h, need - h)) out.held_e()[e] = need;
-                            else if (not spill) atomicAdd(out.failed(), 1);
-                        }
-                    }
-                    ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                    if (thread_idx == 0) *out.flag() = 0;
-                }
-                // Peer spill: lend the free zone-B pages (but a reserve for receive-page growth) for this
-                // call, then borrow peers' lent pages for the keys still short. Borrowed tiles sit after
-                // the key's own tiles, encoded -(2 + global id); cnt[e] = borrowed tiles (until marks)
-                if constexpr (kShared) {
-                    if (spill) {
-                        int* lp = epa_layout.lend_pages(buffer);
-                        if (thread_idx == 0) {
-                            const int nf = eo::dev_ref<int>(rb.meta()->free_pages).load(cuda::memory_order_relaxed);
-                            const int n = max(0, nf - floor_b);
-                            const long long t = n > 0 ? eo::try_take(rb, n) : -1;
-                            lend[2] = t >= 0 ? n : 0;
-                            *reinterpret_cast<unsigned long long*>(lend + 4) = t >= 0 ? static_cast<unsigned long long>(t) : 0;
-                            lend[1] = 0;
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        {
-                            const int n = ptx::ld_volatile<int>(lend + 2);
-                            const auto tb = *reinterpret_cast<volatile unsigned long long*>(lend + 4);
-                            for (int i = thread_idx; i < n; i += kNumNotifyThreads)
-                                lp[i] = na + eo::page_at(rb, tb, i);
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        if (thread_idx == 0) {
-                            __threadfence_system();
-                            const int ep = lend[0] + 1;
-                            cuda::atomic_ref<int, cuda::thread_scope_system>(lend[0]).store(ep, cuda::memory_order_release);
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        const int my_epoch = ptx::ld_volatile<int>(lend);
-                        const int pps = out.meta[13];
-                        // Short keys, tile by tile: the recv_x page from zone A and the y page from zone B where
-                        // free (a borrowed recv_x page costs less than a borrowed y page: combine reads y row by row);
-                        // a missing page is -1, and cnt[e] = missing pages (temporarily). Own pages of these tiles
-                        // go to tmp (given back next call)
-                        // y pages first (zone B only), then recv_x pages (zone A, else what B has left)
-                        for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                            const int need = (key_count[e] + kP - 1) / kP, h = out.held_e()[e];
-                            int miss = 0;
-                            for (int q = h; q < need; ++ q) {
-                                int py;
-                                if (take_from(rb, na, &py, 1)) out.tmp()[atomicAdd(out.tmp_n(), 1)] = py; else py = -1, ++ miss;
-                                out.etable_y()[e * N + q] = py;
-                            }
-                            out.cnt()[e] = miss;
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                            const int need = (key_count[e] + kP - 1) / kP, h = out.held_e()[e];
-                            int miss = 0;
-                            for (int q = h; q < need; ++ q) {
-                                int px;
-                                if (take_from(ra, 0, &px, 1) or take_from(rb, na, &px, 1))
-                                    out.tmp()[atomicAdd(out.tmp_n(), 1)] = px;
-                                else px = -1, ++ miss;
-                                out.etable()[e * N + q] = px;
-                            }
-                            out.cnt()[e] += miss;
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        // Thread 0 claims the missing pages from the lenders in turn (one CAS each), recording
-                        // (lender, first, pages) in lend[8 + 3j]; all threads read the claimed ids in parallel into
-                        // tiles (free until the dense lists)
-                        EP_STATIC_ASSERT(kNumRanks <= 18, "peer spill: lend header holds 18 claims");
-                        if (thread_idx == 0) {
-                            int want = 0, got = 0, nc = 0;
-                            for (int e = 0; e < L; ++ e) want += out.cnt()[e];
-                            want = min(want, N);
-                            for (int k = 1; k < kNumRanks and got < want; ++ k) {
-                                const int d = (rank_idx + k) % kNumRanks;
-                                int* rh = gin.get_sym_ptr<team_t>(lend, d);
-                                cuda::atomic_ref<int, cuda::thread_scope_system> rep(rh[0]), rclaim(rh[1]);
-                                while (rep.load(cuda::memory_order_acquire) < my_epoch) __nanosleep(64);
-                                const int n_d = ptx::ld_volatile<int>(rh + 2);
-                                int c = rclaim.load(cuda::memory_order_relaxed), q = 0;
-                                while ((q = min(want - got, n_d - c)) > 0 and
-                                       not rclaim.compare_exchange_weak(c, c + q, cuda::memory_order_relaxed)) {}
-                                if (q > 0) {
-                                    lend[8 + 3 * nc] = d, lend[9 + 3 * nc] = c, lend[10 + 3 * nc] = q;
-                                    ++ nc, got += q;
-                                }
-                            }
-                            lend[6] = got, lend[7] = nc;
-                            if (got > 0) atomicAdd(out.meta + 11, got);
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        const int got = ptx::ld_volatile<int>(lend + 6);
-                        for (int k = thread_idx; k < got; k += kNumNotifyThreads) {
-                            int j = 0, first = 0;
-                            while (first + ptx::ld_volatile<int>(lend + 10 + 3 * j) <= k) first += ptx::ld_volatile<int>(lend + 10 + 3 * j), ++ j;
-                            const int d = ptx::ld_volatile<int>(lend + 8 + 3 * j), c = ptx::ld_volatile<int>(lend + 9 + 3 * j);
-                            out.tiles()[1 + k] = -2 - (d * pps + ptx::ld_volatile<int>(gin.get_sym_ptr<team_t>(lp, d) + c + k - first));
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                        // Each key fills its missing pages in tile order from its share; complete tiles form a prefix
-                        // (cnt[e] = tiles past the held ones, for the marks)
-                        for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                            int off = 0;
-                            for (int k = 0; k < e; ++ k) off += out.cnt()[k];
-                            const int need = (key_count[e] + kP - 1) / kP, h = out.held_e()[e];
-                            int share = max(0, min(out.cnt()[e], got - off)), k = 0, done = h;
-                            for (int q = h; q < need; ++ q) {
-                                int& px = out.etable()[e * N + q];
-                                int& py = out.etable_y()[e * N + q];
-                                if (px == -1 and k < share) px = out.tiles()[1 + off + k ++];
-                                if (py == -1 and k < share) py = out.tiles()[1 + off + k ++];
-                                if (px != -1 and py != -1 and done == q) ++ done;
-                            }
-                            if (done < need) atomicAdd(out.failed(), 1);
-                            __syncwarp(__activemask());
-                            out.cnt()[e] = done - h;
-                        }
-                        ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                    }
-                }
-                // Marks: own tiles [0, lvalid) of e are e's, [lvalid, held) are free tiles; avail adds the
-                // borrowed tiles
-                for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                    const int need = (key_count[e] + kP - 1) / kP;
-                    const int h = out.held_e()[e], v = out.lvalid()[e];
-                    const int nv = min(need, h);
-                    for (int q = v; q < nv; ++ q) out.tile_expert()[out.etable()[e * N + q]] = e;
-                    for (int q = nv; q < min(v, h); ++ q) out.tile_expert()[out.etable()[e * N + q]] = -1;
-                    out.lvalid()[e] = nv;
-                    out.avail()[e] = nv + (kShared and spill ? out.cnt()[e] : 0);
-                    out.cnt()[e] = 0;
+                    hd[15] = n, hd[4] = got, hd[6] = total - min(total, (N + got) * P), hd[7] += got * P;
                 }
                 ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-                // Dense tile lists (global page ids): key e's valid tiles at offset sum(avail[< e])
-                for (int e = thread_idx; e < L; e += kNumNotifyThreads) {
-                    int off = 0;
-                    for (int k = 0; k < e; ++ k) off += out.avail()[k];
-                    const int nv = out.avail()[e];
-                    for (int q = 0; q < nv; ++ q) {
-                        out.tiles()[1 + off + q] = out.gid(out.etable()[e * N + q]);
-                        out.tiles_y()[1 + off + q] = out.gid(out.etable_y()[e * N + q]);
+                // Copy the claimed tiles' page ids from the lenders' tables (all threads; the lenders
+                // wrote them before publishing their epoch), and mark the rest unplaced
+                {
+                    const int n = ptx::ld_volatile<int>(hd + 15), got = ptx::ld_volatile<int>(hd + 4);
+                    const int total = ptx::ld_volatile<int>(hd + 5);
+                    const int want = max(0, min(total / P, T) - N);
+                    const int64_t toff = seg.tables_offset();
+                    for (int k = thread_idx; k < want; k += kNumNotifyThreads) {
+                        int code = -1;
+                        if (k < got) {
+                            int j = 0, before = 0;
+                            while (before + hd[18 + 3 * j] <= k) before += hd[18 + 3 * j], ++ j;
+                            const int d = hd[16 + 3 * j], c = hd[17 + 3 * j];
+                            const int* ptp = reinterpret_cast<const int*>(reinterpret_cast<char*>(seg.bases()[d]) - layout::EPASeg::kHeaderBytes + toff);
+                            code = layout::EPASeg::code(d, ptx::ld_volatile<int>(ptp + c / P + k - before));
+                        }
+                        tp[N + k] = code;
                     }
-                    if (e == L - 1) out.tiles()[0] = out.tiles_y()[0] = off + nv;
                 }
+                __threadfence_system();
                 ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
             }
 

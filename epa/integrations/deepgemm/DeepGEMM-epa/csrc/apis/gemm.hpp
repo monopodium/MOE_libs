@@ -568,6 +568,34 @@ static void bf16_gemm_tt(const torch::Tensor& a,
 // stage is logical row base_row + j of the segment behind seg_header; stamps: int64
 // [>= RowPull::stamp_count(rows of stage)], zeroed once, private to this stage.
 using EPARowPullArgs = std::tuple<torch::Tensor, torch::Tensor, int, torch::Tensor>;
+// EPArena page map (epa/segment.cuh): (tile_page int32 tensor, page rows, flags: 1 = A, 2 = D, 3 = both)
+using EPAPageArgs = std::tuple<torch::Tensor, int, int>;
+// epa_pages_d: D's own tile map (epa::ttp: GEMM 1 writes h through h's map while reading recv_x's)
+static epa::PageMap make_epa_page_map(const std::optional<EPAPageArgs>& args, const std::optional<torch::Tensor>& d_map = std::nullopt) {
+    if (not args.has_value())
+        return epa::PageMap::disabled();
+    const auto& [tile_page, page_rows, flags] = *args;
+    DG_HOST_ASSERT(tile_page.scalar_type() == torch::kInt and tile_page.is_cuda() and page_rows > 0 and (flags & ~15) == 0);
+    const int* dt = nullptr;
+    if (d_map.has_value()) {
+        DG_HOST_ASSERT(d_map->scalar_type() == torch::kInt and d_map->is_cuda() and (flags & 2) != 0);
+        dt = d_map->data_ptr<int>();
+    }
+    return epa::PageMap{tile_page.data_ptr<int>(), page_rows, flags, dt};
+}
+// epa::ttp source for a RowPull: (tile_map int32, peers_ptr, pool_ptr, tile_rows, rows-this-call int32 [1], epoch_ptr)
+using EPATTPArgs = std::tuple<torch::Tensor, int64_t, int64_t, int, torch::Tensor, int64_t>;
+static epa::RowPull with_ttp(epa::RowPull rp, const std::optional<EPATTPArgs>& t) {
+    if (not t.has_value() or not rp.enabled())
+        return rp;
+    const auto& [tmap, peers, pool, tile_rows, total, epoch] = *t;
+    DG_HOST_ASSERT(tmap.scalar_type() == torch::kInt and total.scalar_type() == torch::kInt and tile_rows > 0);
+    rp.tmap = tmap.data_ptr<int>(), rp.peers = reinterpret_cast<const unsigned long long*>(peers);
+    rp.pool = reinterpret_cast<const char*>(pool), rp.tile_rows = tile_rows;
+    rp.tile_bytes = static_cast<long long>(rp.row_bytes) * tile_rows;
+    rp.total = total.data_ptr<int>(), rp.epoch = reinterpret_cast<const unsigned*>(epoch);
+    return rp;
+}
 static epa::RowPull make_epa_row_pull(const std::optional<EPARowPullArgs>& args) {
     if (not args.has_value())
         return epa::RowPull::disabled();
@@ -589,7 +617,11 @@ static void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& a, const torc
                                               const bool& ensure_zero_padding,
                                               const std::optional<int>& expected_m_for_psum_layout,
                                               const std::shared_ptr<EpilogueClass>& epilogue_class,
-                                              const std::optional<EPARowPullArgs>& epa_prefetch = std::nullopt) {
+                                              const std::optional<EPARowPullArgs>& epa_prefetch = std::nullopt,
+                                              const std::optional<EPAPageArgs>& epa_pages = std::nullopt,
+                                              const std::optional<torch::Tensor>& epa_pages_d = std::nullopt,
+                                              const std::optional<EPATTPArgs>& epa_ttp = std::nullopt,
+                                              const std::vector<int64_t>& epa_peer_bases = {}) {
     // Shape must be `[M, K] @ [G, N, K].mT`
     const auto major_a = get_major_type_ab(a);
     const auto major_b = get_major_type_ab(b);
@@ -600,7 +632,10 @@ static void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& a, const torc
     const auto [m, k] = get_shape<2>(a);
     const auto [num_groups, n, k_] = get_shape<3>(b);
     const auto [m_, n_] = get_shape<2>(d);
-    DG_HOST_ASSERT(m == m_ and n == n_ and k == k_);
+    // epa::ttp: A and D are views of the whole pool with different row sizes, so their row counts
+    // differ; each TMA map covers its own tensor's rows (rows come from the tile maps)
+    const bool pool_views = epa_pages.has_value() and epa_pages_d.has_value();
+    DG_HOST_ASSERT((m == m_ or pool_views) and n == n_ and k == k_);
     DG_HOST_ASSERT(n > 0 and k > 0 and num_groups > 0);
     DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(b.scalar_type() == torch::kBFloat16);
@@ -628,15 +663,21 @@ static void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& a, const torc
     const auto arch_major = jit->device.get_arch_major();
     if (arch_major == 9) {
         DG_HOST_ASSERT(epilogue_class == nullptr and "Custom epilogues require SM100");
+        DG_HOST_ASSERT(not epa_pages.has_value() and "EPArena page map requires SM100");
         sm90_m_grouped_bf16_gemm_contiguous(a, b, d, grouped_layout,
                                             num_groups, m, n, k, major_a, major_b, compiled_dims,
                                             use_psum_layout, expected_m_for_psum_layout);
     } else if (arch_major == 10) {
+        // pool views: the kernel and the config heuristics see the logical rows (expected_m), exactly as
+        // for dense tensors of that many rows; only the TMA maps cover the views' physical rows
+        const int m_logical = pool_views ? expected_m_for_psum_layout.value_or(static_cast<int>(m)) : static_cast<int>(m);
         sm100_m_grouped_bf16_gemm_contiguous(a, b, d, grouped_layout,
-                                             num_groups, m, n, k, major_a, major_b, compiled_dims,
-                                             use_psum_layout, ensure_zero_padding, expected_m_for_psum_layout,
+                                             num_groups, m_logical, n, k, major_a, major_b, compiled_dims,
+                                             use_psum_layout, ensure_zero_padding, pool_views ? std::nullopt : expected_m_for_psum_layout,
                                              resolve_epilogue_class(epilogue_class, std::nullopt, d),
-                                             epa::RowPull::disabled(), make_epa_row_pull(epa_prefetch));
+                                             epa::RowPull::disabled(), with_ttp(make_epa_row_pull(epa_prefetch), epa_ttp), make_epa_page_map(epa_pages, epa_pages_d),
+                                             pool_views ? static_cast<int>(m_) : -1, pool_views ? static_cast<int>(m) : -1,
+                                             epa_peer_bases);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -652,7 +693,8 @@ static void m_grouped_bf16_gemm_nt_contiguous_epa_pull(const torch::Tensor& a, c
                                                        const torch::Tensor& stamps,
                                                        const std::string& compiled_dims,
                                                        const bool& ensure_zero_padding,
-                                                       const std::optional<EPARowPullArgs>& epa_prefetch) {
+                                                       const std::optional<EPARowPullArgs>& epa_prefetch,
+                                                       const std::optional<EPATTPArgs>& epa_ttp) {
     const auto [m, k] = get_shape<2>(a);
     const auto [num_groups, n, k_] = get_shape<3>(b);
     const auto [m_, n_] = get_shape<2>(d);
@@ -667,8 +709,8 @@ static void m_grouped_bf16_gemm_nt_contiguous_epa_pull(const torch::Tensor& a, c
                                          num_groups, m, n, k, get_major_type_ab(a), get_major_type_ab(b), compiled_dims,
                                          true, ensure_zero_padding, std::nullopt,
                                          resolve_epilogue_class(nullptr, std::nullopt, d),
-                                         make_epa_row_pull(EPARowPullArgs{a, seg_header, base_row, stamps}),
-                                         make_epa_row_pull(epa_prefetch));
+                                         with_ttp(make_epa_row_pull(EPARowPullArgs{a, seg_header, base_row, stamps}), epa_ttp),
+                                         with_ttp(make_epa_row_pull(epa_prefetch), epa_ttp));
 }
 
 static void m_grouped_bf16_gemm_nn_contiguous(const torch::Tensor& a, const torch::Tensor& b,
@@ -1009,13 +1051,18 @@ static void register_apis(pybind11::module_& m) {
           py::arg("ensure_zero_padding") = true,
           py::arg("expected_m_for_psum_layout") = std::nullopt,
           py::arg("epilogue") = nullptr,
-          py::arg("epa_prefetch") = std::nullopt);
+          py::arg("epa_prefetch") = std::nullopt,
+          py::arg("epa_pages") = std::nullopt,
+          py::arg("epa_pages_d") = std::nullopt,
+          py::arg("epa_ttp") = std::nullopt,
+          py::arg("epa_peer_bases") = std::vector<int64_t>{});
     m.def("m_grouped_bf16_gemm_nt_contiguous_epa_pull", &m_grouped_bf16_gemm_nt_contiguous_epa_pull,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
           py::arg("seg_header"), py::arg("base_row"), py::arg("stamps"),
           py::arg("compiled_dims") = "nk",
           py::arg("ensure_zero_padding") = true,
-          py::arg("epa_prefetch") = std::nullopt);
+          py::arg("epa_prefetch") = std::nullopt,
+          py::arg("epa_ttp") = std::nullopt);
     m.def("m_grouped_bf16_gemm_nn_contiguous", &m_grouped_bf16_gemm_nn_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
           py::arg("compiled_dims") = "nk",

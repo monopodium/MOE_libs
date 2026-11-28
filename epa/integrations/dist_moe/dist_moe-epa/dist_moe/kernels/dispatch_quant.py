@@ -19,6 +19,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
+from ._tile_map import tm_row
 from ..formats import (
     CUBLAS_BLOCKED_ENTRIES_PER_ROW_LANE,
     CUBLAS_BLOCKED_SCALE_COLS_PER_ATOM,
@@ -1186,6 +1187,7 @@ def _dispatch_gather_producer_body(  # noqa: C901
     gather_columns: cutlass.Constexpr[bool] = False,
     K_SEGMENTS: cutlass.Constexpr[int] = 1,
     M_INTERLEAVE: cutlass.Constexpr[int] = 0,
+    dst_map_addr=None,
 ) -> None:
     """Gather producer body (GATHER WG, 128 threads): pulls A from
     peer GPUs via per-row pointer indirection, signals per-M-tile
@@ -1274,6 +1276,8 @@ def _dispatch_gather_producer_body(  # noqa: C901
     while work.is_valid_tile:
         m_size = work.m_size
         start_am = work.split_prefix
+        # destination rows through the tile map (_tile_map.py); peer pointers stay logical
+        dst_start_am = tm_row(dst_map_addr, start_am)
         tile_m_start_per_group = work.m_tile_prefix
 
         if work.is_valid_tile:
@@ -1358,7 +1362,7 @@ def _dispatch_gather_producer_body(  # noqa: C901
                     peer_bases.append(peer_base)
                     dst_row_bases.append(
                         a_local_addr_i64
-                        + cutlass.Int64(start_am + global_row)
+                        + cutlass.Int64(dst_start_am + global_row)
                         * cutlass.Int64(stride_am_elems)
                         * cutlass.Int64(elem_size_bytes_a)
                     )

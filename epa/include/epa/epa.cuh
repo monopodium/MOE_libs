@@ -15,7 +15,7 @@
 //                    (fallback to peers' arenas), WarpHeap (malloc / free), PagedArray
 //     space.cuh      Space: cross-GPU paged objects (page table, borrow cache, leases)
 //   pieces for a receive buffer (DeepEP)
-//     segment.cuh    Segment: a GPU's receive rows plus rows borrowed from peers' tails
+//     segment.cuh    Segment: a GPU's receive rows in pages (page table per tile), plus pages peers lend
 //     row_pull.cuh   RowPull: a GEMM's A rows staged from a Segment, local or peer
 //   host side
 //     heap.hpp       one cudaMalloc per rank shared through cudaIpc; lifetime planner

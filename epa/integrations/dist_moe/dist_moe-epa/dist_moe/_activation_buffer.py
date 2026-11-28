@@ -1734,11 +1734,9 @@ class ModelConfig:
             imbalance_factor=imbalance_factor,
             num_local_experts=self.num_local_experts,
             routing_world_size=self.routing_world_size,
-            routing_m_multiple_of=(
-                self.routing_m_multiple_of
-                if self.blockscaled_storage is not None
-                else None
-            ),
+            # padded groups: block-scaled, or EPArena's tile-aligned BF16 groups (routing_m_multiple_of
+            # is None otherwise); without the padding, routing at the full EP factor overflows
+            routing_m_multiple_of=self.routing_m_multiple_of,
             max_num_recv_tokens=self.max_num_recv_tokens,
         )
 
@@ -1986,7 +1984,7 @@ class ForwardPlan:
     packed_offsets: torch.Tensor | None = None
     # Present only for block-scaled activation-buffer plans.
     blockscaled: BlockscaledForwardPlan | None = None
-    # EPArena elastic frame: [1] int64 rows the scratch tensors hold (None: all rows)
+    # EPArena pool (_ttp_plan.cu): [1] int64 rows the frame tensors hold (None: all rows)
     frame_rows: torch.Tensor | None = None
 
 
@@ -2105,7 +2103,7 @@ class BackwardPlan:
     grad_h1_offset: torch.Tensor
     # Present only for block-scaled activation-buffer plans.
     blockscaled: BlockscaledBackwardPlan | None = None
-    # EPArena elastic frame: [1] int64 rows the scratch tensors hold (None: all rows)
+    # EPArena pool (_ttp_plan.cu): [1] int64 rows the frame tensors hold (None: all rows)
     frame_rows: torch.Tensor | None = None
     # EPArena lean layout: [1] int64, 1 when x_gathered must be pulled again before W13 WGRAD
     lean: torch.Tensor | None = None
@@ -2331,7 +2329,6 @@ def get_forward_plan(
     inference_mode: bool = False,
     num_recv_tokens_per_rank_snapshot: torch.Tensor | None = None,
     scratch_only: bool = False,
-    frame: bool = False,
 ) -> ForwardPlan:
     """Create a forward execution plan for distributed MoE layer.
 
@@ -2364,9 +2361,6 @@ def get_forward_plan(
             per-rank counts consumed by the corresponding backward pass.
         scratch_only: If True, use shared scratch without changing saved-state
             pointers because no backward can consume this forward.
-        frame: EPArena elastic frame. Scratch tensors hold only the rows that
-            fit above the last activation slot (``ForwardPlan.frame_rows``);
-            the caller runs the GEMMs in rounds of that many rows.
 
     Returns:
         ForwardPlan with the recompute decision and memory offsets. BF16 packs
@@ -2382,7 +2376,7 @@ def get_forward_plan(
             f"inference_mode={inference_mode}."
         )
     scratch_only = scratch_only or inference_mode
-    if scratch_only and not inference_mode:
+    if scratch_only and not inference_mode and not getattr(getattr(buffer_status, "ttp", None), "host_tiles", 0):
         validate_scratch_only_capacity(
             buffer_status.scratch_region_size,
             model_config,
@@ -2420,6 +2414,33 @@ def get_forward_plan(
             scratch_only,
         )
 
+    ttp_pool = getattr(buffer_status, "ttp", None)
+    if ttp_pool is not None:
+        # EPArena two-table pool (_ttp_pool.py): the on-device planner of _ttp_plan.cu places this
+        # layer's checkpoint and the call's frame as pool objects and writes the same offsets
+        need_recompute = torch.empty(1, dtype=torch.bool, device=device)
+        fwd_offsets = torch.empty(_BF16_FORWARD_STATE_COUNT, dtype=torch.int64, device=device)
+        frame_rows = torch.empty(1, dtype=torch.int64, device=device)
+        # aligned groups: x_gathered, h1, h2 as [offset, tile map] (kernels/_tile_map.py)
+        tm = torch.empty(3, 2, dtype=torch.int64, device=device) if ttp_pool.align else None
+        ttp_pool.plan_forward(
+            ttp_pool.shape(model_config, buffer_status.ttp_slot_pages, buffer_status.ttp_lean,
+                           _num_moe_layers_in_selected_slot),
+            num_recv_tokens, num_recv_tokens_per_rank, num_recv_tokens_per_rank_snapshot,
+            buffer_status.saved_activation_bytes_per_rank, buffer_status.moe_layer_id, selection,
+            need_recompute, fwd_offsets, frame_rows, tm, scratch=scratch_only,
+        )
+        x_offset, x_gathered_offset, h1_offset, h2_offset, h3_offset = fwd_offsets[
+            :_BF16_FORWARD_PLAN_OFFSET_COUNT
+        ].chunk(_BF16_FORWARD_PLAN_OFFSET_COUNT)
+        if tm is not None:
+            x_gathered_offset, h1_offset, h2_offset = tm.unbind(0)
+        return ForwardPlan(
+            need_recompute=need_recompute, x_offset=x_offset, x_gathered_offset=x_gathered_offset,
+            h1_offset=h1_offset, h2_offset=h2_offset, h3_offset=h3_offset, activation_slot_id_1=selection,
+            packed_offsets=fwd_offsets, frame_rows=frame_rows,
+        )
+
     # Allocate output tensors for plan offsets
     need_recompute = torch.empty(1, dtype=torch.bool, device=device)
     # Pack offsets and the selected slot into one forward-produced tensor so
@@ -2431,7 +2452,6 @@ def get_forward_plan(
     )
 
     N = buffer_status.num_activation_slots
-    frame_rows = torch.empty(1, dtype=torch.int64, device=device) if frame else None
 
     # Launch kernel with single thread block
     # NOTE: buffer_offsets and saved_activation_bytes_per_rank are updated IN-PLACE
@@ -2458,8 +2478,6 @@ def get_forward_plan(
         moe_layer_id_ptr=buffer_status.moe_layer_id,
         num_moe_layers=_num_moe_layers_in_selected_slot,
         scratch_only=scratch_only,
-        frame_rows_ptr=frame_rows,
-        FRAME=frame,
     )
 
     # Parse individual offsets from the tensor:
@@ -2482,7 +2500,6 @@ def get_forward_plan(
         h3_offset=h3_offset,
         activation_slot_id_1=selection,
         packed_offsets=fwd_offsets,
-        frame_rows=frame_rows,
     )
 
     # buffer_status.buffer_offsets and buffer_status.saved_activation_bytes_per_rank
@@ -2497,7 +2514,6 @@ def get_backward_plan(
     forward_plan: ForwardPlan,
     buffer_status: ActivationBuffer,
     model_config: ModelConfig,
-    frame: bool = False,
     lean: bool = True,
 ) -> BackwardPlan:
     """Create a backward execution plan for distributed MoE layer.
@@ -2550,10 +2566,26 @@ def get_backward_plan(
     # bwd_offsets: [x_gathered, h1, h2, grad_h2, grad_h3_gathered, grad_h1]
     # In recompute mode, x_gathered and h1 are fresh scratch allocations
     # In no-recompute mode, they match the saved forward plan offsets
+    ttp_pool = getattr(buffer_status, "ttp", None)
+    if ttp_pool is not None:
+        bwd_offsets = torch.empty(6, dtype=torch.int64, device=device)
+        frame_out = torch.empty(2, dtype=torch.int64, device=device)   # rows, lean
+        tm = torch.empty(6, 2, dtype=torch.int64, device=device) if ttp_pool.align else None
+        ttp_pool.plan_backward(
+            ttp_pool.shape(model_config, buffer_status.ttp_slot_pages, lean and buffer_status.ttp_lean,
+                           buffer_status._num_moe_layers_in_selected_slot),
+            num_recv_tokens, num_recv_tokens_per_rank, buffer_status.saved_activation_bytes_per_rank,
+            buffer_status.moe_layer_id, forward_plan.activation_slot_id_1, forward_plan.need_recompute,
+            forward_plan.x_gathered_offset, forward_plan.h1_offset, bwd_offsets, frame_out, tm,
+        )
+        xg, h1, h2, gh2, gh3, gh1 = bwd_offsets.chunk(6) if tm is None else tm.unbind(0)
+        return BackwardPlan(
+            x_gathered_offset=xg, h1_offset=h1, h2_offset=h2, grad_h2_offset=gh2, grad_h3_gathered_offset=gh3,
+            grad_h1_offset=gh1, frame_rows=frame_out[:1], lean=frame_out[1:],
+        )
     bwd_offsets = torch.empty(6, dtype=torch.int64, device=device)
 
     N = buffer_status.num_activation_slots
-    frame_out = torch.empty(2, dtype=torch.int64, device=device) if frame else None   # rows, lean
 
     # Launch kernel with single thread block
     # NOTE: buffer_offsets and saved_activation_bytes_per_rank are updated IN-PLACE
@@ -2580,9 +2612,6 @@ def get_backward_plan(
         buffer_size=buffer_status.buffer.numel(),
         num_activation_slots=N,
         moe_layer_id_ptr=buffer_status.moe_layer_id,
-        frame_rows_ptr=frame_out,
-        FRAME=frame,
-        LEAN=lean,
     )
 
     # Parse offsets from the tensor
@@ -2603,8 +2632,6 @@ def get_backward_plan(
         grad_h2_offset=grad_h2_offset,
         grad_h3_gathered_offset=grad_h3_gathered_offset,
         grad_h1_offset=grad_h1_offset,
-        frame_rows=None if frame_out is None else frame_out[:1],
-        lean=None if frame_out is None else frame_out[1:],
     )
 
     # buffer_status.buffer_offsets and buffer_status.saved_activation_bytes_per_rank

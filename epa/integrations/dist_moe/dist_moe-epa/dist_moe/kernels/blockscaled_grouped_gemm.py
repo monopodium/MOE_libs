@@ -9,6 +9,7 @@
 Persistent, warp-specialized SM100 kernel. Mirrors
 ``grouped_gemm.py`` (bf16/fp16) with two deltas:
 (1) MMA path is Blackwell's block-scaled tcgen05 variant reading SFA/SFB
+from ._tile_map import range_bytes as _tm_range_bytes
 from TMEM; (2) the TMA producer loads SFA/SFB before A/B onto the same
 combined ``ab_full_mbar``.
 
@@ -917,7 +918,7 @@ def _blockscaled_grouped_gemm(  # noqa: C901
     if use_activation_buffer:
         assert activation_buffer is not None and activation_offsets is not None
         activation_buffer_base_ptr = activation_buffer.data_ptr()
-        activation_buffer_size_bytes = activation_buffer.nbytes
+        activation_buffer_size_bytes = _tm_range_bytes(activation_buffer)
         activation_offsets_tensor = activation_offsets
     else:
         activation_buffer_base_ptr = 0

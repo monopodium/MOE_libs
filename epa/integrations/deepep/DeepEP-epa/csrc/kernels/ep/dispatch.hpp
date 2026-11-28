@@ -53,8 +53,7 @@ static void launch_dispatch(void* x, void* sf,
                             const bool& do_cpu_sync,
                             const at::cuda::CUDAStream& stream,
                             const int& epa_cap = -1, const int& epa_pool = 0, const int64_t& epa_tables = 0,
-                            const int& epa_out_p = 0, const int& epa_out_pages = 0,
-                            int* epa_out_meta = nullptr, void* epa_out_arena = nullptr) {
+                            int* epa_seg = nullptr) {
     // Cached mode does not support expert token counting
     if (cached_mode)
         EP_HOST_ASSERT(cumulative_local_expert_recv_stats == nullptr);
@@ -91,7 +90,7 @@ static void launch_dispatch(void* x, void* sf,
     std::string header_name, func_name;
     if (num_scaleout_ranks == 1) {
         header_name = "dispatch";
-        func_name = std::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+        func_name = std::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
             is_scaleup_nvlink,
             do_cpu_sync,
             reuse_slot_indices,
@@ -102,10 +101,9 @@ static void launch_dispatch(void* x, void* sf,
             num_max_tokens_per_rank,
             num_experts, num_topk, expert_alignment,
             num_qps, num_timeout_cycles,
-            epa_cap, epa_pool, epa_tables,
-            epa_out_p, epa_out_pages);
+            epa_cap, epa_pool, epa_tables);
     } else {
-        EP_HOST_ASSERT(epa_out_p == 0 and "paged output needs the direct path");
+        EP_HOST_ASSERT(epa_seg == nullptr and "EPArena segment needs the direct path");
         EP_HOST_ASSERT(epa_cap == -1 and "EPArena needs the direct NVLink path");
         header_name = "hybrid_dispatch";
         func_name = std::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
@@ -151,7 +149,7 @@ static void __instantiate_kernel() {{
             buffer,
             workspace, mapped_host_workspace,
             scaleup_rank_idx,
-            epa_out_meta, static_cast<char*>(epa_out_arena)
+            epa_seg
         );
     } else {
         jit->launch(
@@ -194,8 +192,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           const at::cuda::CUDAStream& stream,
                                           const int& epa_cap = -1, const int& epa_pool = 0, const int64_t& epa_tables = 0,
                                           void* const* epa_peer_buffers = nullptr,
-                                          const int& epa_out_p = 0, const int& epa_out_pages = 0,
-                                          int* epa_out_meta = nullptr) {
+                                          int* epa_seg = nullptr) {
     // Maximize shared memory utilization
     const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
     const auto num_warps = std::min(num_smem_bytes / token_layout.get_num_bytes<true>(), 32);
@@ -206,7 +203,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
 #include <deep_ep/impls/ep/dispatch_copy_epilogue.cuh>
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )", do_expand, cached_mode, do_zero_padding,
         num_sms, num_channels, num_warps,
@@ -214,8 +211,7 @@ static void __instantiate_kernel() {{
         num_hidden_bytes, num_sf_packs,
         num_max_tokens_per_rank,
         num_experts, num_topk, expert_alignment,
-        epa_cap, epa_pool, epa_tables,
-        epa_out_p, epa_out_pages));
+        epa_cap, epa_pool, epa_tables));
 
     // Launch
     jit->launch(
@@ -237,7 +233,7 @@ static void __instantiate_kernel() {{
         recv_sf_token_stride, recv_sf_hidden_stride,
         scaleout_rank_idx, scaleup_rank_idx,
         epa_peer_buffers,
-        epa_out_meta
+        epa_seg
     );
 }
 

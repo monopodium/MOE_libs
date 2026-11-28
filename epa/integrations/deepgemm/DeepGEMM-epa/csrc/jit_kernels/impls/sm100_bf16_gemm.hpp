@@ -11,8 +11,42 @@
 #include "runtime_utils.hpp"
 
 #include <epa/row_pull.cuh>
+#include <map>
+#include <mutex>
 
 namespace deep_gemm {
+
+// epa::ttp, PageMap::kTTP: one D tensor map per GPU, each over that GPU's pool (same shape as D's map
+// here), kept in device memory so the epilogue can pick one per block. Built once per shape and cached:
+// the first call must not be inside a CUDA graph capture.
+static const void* epa_peer_cd_table(const torch::Tensor& d, const std::vector<int64_t>& bases,
+                                     const int& rows, const int& n, const GemmConfig& config) {
+    static std::map<std::vector<int64_t>, void*> cache;
+    static std::mutex mu;
+    std::vector<int64_t> key = bases;
+    key.insert(key.end(), {rows, n, config.storage_config.store_block_m, config.storage_config.store_block_n,
+                           config.storage_config.swizzle_cd_mode, d.stride(-2), static_cast<int64_t>(d.element_size())});
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(key); it != cache.end())
+        return it->second;
+    DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
+                   "epa peer D maps: run once before graph capture");
+    std::vector<CUtensorMap> maps;
+    for (const auto& b: bases) {
+        // a peer's pool lives on another device: give the target device so torch skips its pointer check
+        const auto view = at::for_blob(reinterpret_cast<void*>(b), d.sizes()).strides(d.strides())
+                              .options(d.options()).target_device(d.device()).make_tensor();
+        maps.push_back(make_tma_cd_desc(view, rows, n,
+                                        config.storage_config.store_block_m,
+                                        config.storage_config.store_block_n,
+                                        static_cast<int>(d.stride(-2)), 1,
+                                        config.storage_config.swizzle_cd_mode));
+    }
+    void* dev = nullptr;
+    DG_CUDA_RUNTIME_CHECK(cudaMalloc(&dev, maps.size() * sizeof(CUtensorMap)));
+    DG_CUDA_RUNTIME_CHECK(cudaMemcpy(dev, maps.data(), maps.size() * sizeof(CUtensorMap), cudaMemcpyHostToDevice));
+    return cache[key] = dev;
+}
 
 class SM100BF16GemmRuntime final {
 public:
@@ -28,6 +62,7 @@ public:
         std::shared_ptr<EpilogueClass> epilogue_class;
         epa::RowPull row_pull = epa::RowPull::disabled();       // A pulled from an EPArena segment
         epa::RowPull row_prefetch = epa::RowPull::disabled();   // a later launch's stage, filled ahead
+        epa::PageMap page_map = epa::PageMap::disabled();       // A / D rows in an EPArena segment's pages
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
@@ -79,7 +114,7 @@ static void __instantiate_kernel() {{
             kernel, args.options,
             args.grouped_layout, args.gemm_desc.m, args.gemm_desc.n, args.gemm_desc.k, args.epilogue_class->make_epilogue_operator_args(args.gemm_desc.m, args.gemm_desc.n),
             args.tensor_map_a, args.tensor_map_b,
-            args.tensor_map_cd, args.row_pull, args.row_prefetch
+            args.tensor_map_cd, args.row_pull, args.row_prefetch, args.page_map
         );
     }
 };
@@ -152,7 +187,11 @@ static void sm100_m_grouped_bf16_gemm_contiguous(const torch::Tensor& a,
                                                  const std::optional<int>& expected_m_for_psum_layout,
                                                  const std::shared_ptr<EpilogueClass>& epilogue_class,
                                                  epa::RowPull row_pull = epa::RowPull::disabled(),
-                                                 epa::RowPull row_prefetch = epa::RowPull::disabled()) {
+                                                 epa::RowPull row_prefetch = epa::RowPull::disabled(),
+                                                 epa::PageMap page_map = epa::PageMap::disabled(),
+                                                 const int& d_rows = -1,     // epa::ttp pool views: D's own row count
+                                                 const int& a_rows = -1,     // and A's (m is then the logical row count)
+                                                 const std::vector<int64_t>& peer_bases = {}) {  // kTTP: every GPU's pool base
     const auto gemm_type = use_psum_layout ?
         GemmType::MGroupedContiguousWithPsumLayout : GemmType::MGroupedContiguous;
 
@@ -180,7 +219,7 @@ static void sm100_m_grouped_bf16_gemm_contiguous(const torch::Tensor& a,
     };
     const auto config = get_best_config<SM100ArchSpec>(desc);
 
-    const auto tensor_map_a = make_tma_a_desc(major_a, a, m, k,
+    const auto tensor_map_a = make_tma_a_desc(major_a, a, a_rows > 0 ? a_rows : m, k,
                                               config.storage_config.load_block_m,
                                               config.layout.block_k,
                                               static_cast<int>(a.stride(get_non_contiguous_dim(major_a))), 1,
@@ -190,17 +229,27 @@ static void sm100_m_grouped_bf16_gemm_contiguous(const torch::Tensor& a,
                                               config.layout.block_k,
                                               static_cast<int>(b.stride(get_non_contiguous_dim(major_b))), num_groups,
                                               config.storage_config.swizzle_b_mode);
-    const auto tensor_map_cd = make_tma_cd_desc(d, m, n,
+    const auto tensor_map_cd = make_tma_cd_desc(d, d_rows > 0 ? d_rows : m, n,
                                                 config.storage_config.store_block_m,
                                                 config.storage_config.store_block_n,
                                                 static_cast<int>(d.stride(-2)), 1,
                                                 config.storage_config.swizzle_cd_mode);
+
+    // epa::ttp: D tiles may sit in another GPU's pool (kTTP)
+    if (page_map.on(epa::PageMap::kTTP)) {
+        DG_HOST_ASSERT(page_map.on(epa::PageMap::kD) and not peer_bases.empty());
+        page_map.peer_cd = epa_peer_cd_table(d, peer_bases, d_rows > 0 ? d_rows : m, n, config);
+    }
 
     // EPArena row pull / prefetch: run on the spare warps 2-3
     if (row_pull.enabled())
         DG_HOST_ASSERT(use_psum_layout and major_a == cute::UMMA::Major::K);
     if (row_pull.enabled() or row_prefetch.enabled())
         DG_HOST_ASSERT(config.launch_config.num_non_epilogue_threads == 128 and major_a == cute::UMMA::Major::K);
+    // EPArena page map: a block's rows must sit in one page
+    if (page_map.flags != 0)
+        DG_HOST_ASSERT(use_psum_layout and config.layout.block_m <= page_map.page_rows and
+                       page_map.page_rows % config.layout.block_m == 0 and "EPArena page map: block M must divide the page rows");
 
     // Compile and launch
     SM100BF16GemmRuntime::compile_and_launch("sm100_bf16_m_grouped_gemm_contiguous", {
@@ -218,7 +267,8 @@ static void sm100_m_grouped_bf16_gemm_contiguous(const torch::Tensor& a,
         .tensor_map_cd = tensor_map_cd,
         .epilogue_class = epilogue_class,
         .row_pull = row_pull,
-        .row_prefetch = row_prefetch
+        .row_prefetch = row_prefetch,
+        .page_map = page_map
     });
 }
 

@@ -1,0 +1,25 @@
+{"bench": "env", "gpu": "NVIDIA B300 SXM6 AC", "torch": "2.13.0+cu132", "page_bytes": 2097152}
+{"bench": "memory", "version": "v1", "routing": "uniform", "tiles": 222, "pool_pages": 800, "pages_used": 588, "MiB_used": 1176, "not_mapped": 0, "errors": 0, "recv_x_pages": 195, "h_pages": 111, "a_pages": 56, "one_tile_per_page_recv_x": 222, "leased": 0}
+{"bench": "calls", "version": "v1", "routing": "uniform", "tiles": 222, "pool_pages": 800, "per_call_us": {"begin_epoch": 1.13, "place": 4.99, "handover": 4.71, "release": 8.71}, "calls_per_layer": {"begin_epoch": 1, "place": 3, "handover": 1, "release": 3}, "kernel_sum_us": 46.9, "graph_us": 45.4, "eager_us": 52.8, "launches": 9}
+{"bench": "memory", "version": "v1", "routing": "extreme", "tiles": 352, "pool_pages": 800, "pages_used": 799, "MiB_used": 1598, "not_mapped": 0, "errors": 0, "recv_x_pages": 309, "h_pages": 176, "a_pages": 88, "one_tile_per_page_recv_x": 352, "leased": 0}
+{"bench": "calls", "version": "v1", "routing": "extreme", "tiles": 352, "pool_pages": 800, "per_call_us": {"begin_epoch": 1.14, "place": 5.43, "handover": 4.82, "release": 9.48}, "calls_per_layer": {"begin_epoch": 1, "place": 3, "handover": 1, "release": 3}, "kernel_sum_us": 50.7, "graph_us": 51.5, "eager_us": 53.0, "launches": 9}
+{"bench": "memory", "version": "v2", "routing": "uniform", "tiles": 222, "pool_pages": 616, "pages_used": 421, "MiB_used": 842, "not_mapped": 0, "errors": 0, "recv_x_pages": 195, "h_pages": 111, "a_pages": 56, "one_tile_per_page_recv_x": 222, "leased": 167}
+{"bench": "calls", "version": "v2", "routing": "uniform", "tiles": 222, "pool_pages": 616, "per_call_us": {"begin_epoch": 1.31, "place": 6.09, "release": 7.9, "handover": 3.79, "acquire": 4.06}, "calls_per_layer": {"begin_epoch": 1, "place": 3, "release": 4, "handover": 1, "acquire": 1}, "kernel_sum_us": 59.0, "graph_us": 59.7, "eager_us": 64.0, "launches": 11}
+{"bench": "memory", "version": "v2", "routing": "extreme", "tiles": 352, "pool_pages": 616, "pages_used": 572, "MiB_used": 1144, "not_mapped": 0, "errors": 0, "recv_x_pages": 308, "h_pages": 176, "a_pages": 88, "one_tile_per_page_recv_x": 352, "leased": 226}
+{"bench": "calls", "version": "v2", "routing": "extreme", "tiles": 352, "pool_pages": 616, "per_call_us": {"begin_epoch": 1.31, "place": 7.74, "release": 8.33, "handover": 3.93, "acquire": 4.06}, "calls_per_layer": {"begin_epoch": 1, "place": 3, "release": 4, "handover": 1, "acquire": 1}, "kernel_sum_us": 65.8, "graph_us": 65.9, "eager_us": 70.8, "launches": 11}
+{"bench": "scale", "tiles": 16, "place_recv_x_us": 3.98, "release_recv_x_us": 8.34, "place_h_us": 4.03, "release_h_us": 8.33, "pool_pages": 1200}
+{"bench": "scale", "tiles": 64, "place_recv_x_us": 4.18, "release_recv_x_us": 8.73, "place_h_us": 4.01, "release_h_us": 8.62, "pool_pages": 1200}
+{"bench": "scale", "tiles": 128, "place_recv_x_us": 4.63, "release_recv_x_us": 9.3, "place_h_us": 4.25, "release_h_us": 9.08, "pool_pages": 1200}
+{"bench": "scale", "tiles": 256, "place_recv_x_us": 5.47, "release_recv_x_us": 10.42, "place_h_us": 4.69, "release_h_us": 10.02, "pool_pages": 1200}
+{"bench": "scale", "tiles": 512, "place_recv_x_us": 7.06, "release_recv_x_us": 12.65, "place_h_us": 5.61, "release_h_us": 11.7, "pool_pages": 1200}
+{"bench": "scale", "tiles": 1024, "place_recv_x_us": 10.19, "release_recv_x_us": 16.91, "place_h_us": 7.46, "release_h_us": 15.16, "pool_pages": 1200}
+{"bench": "kv_state", "live_blocks": 4000, "pages_held": 750, "holes": 2000}
+{"bench": "kv", "blocks": 1, "map_us": 6.66, "unmap_us": 3.37, "holes_before": 2000}
+{"bench": "kv", "blocks": 16, "map_us": 7.45, "unmap_us": 3.6, "holes_before": 2000}
+{"bench": "kv", "blocks": 128, "map_us": 9.39, "unmap_us": 6.72, "holes_before": 2000}
+{"bench": "kv", "blocks": 512, "map_us": 18.99, "unmap_us": 19.05, "holes_before": 2000}
+{"bench": "lookup", "object": "recv_x", "tiles": 352, "tile_bytes": 1835008, "MB": 646, "paged_us": 226.1, "dense_us": 321.1, "paged_GBps": 5712.7, "dense_GBps": 4022.8, "overhead_pct": -29.58, "per_row_lookup_us": 243.5}
+{"bench": "lookup", "object": "kv", "tiles": 4000, "tile_bytes": 262144, "MB": 1049, "paged_us": 346.7, "dense_us": 393.0, "paged_GBps": 6048.8, "dense_GBps": 5336.3, "overhead_pct": -11.78, "per_row_lookup_us": 558.7}
+{"bench": "host", "object": "recv_x", "tiles": 128, "MB": 235, "evict_plan_us": 304.5, "evict_commit_us": 484.8, "prefetch_plan_us": 185.2, "prefetch_commit_us": 116.9, "copy_us_each": 4518.9, "copy_GBps": 52.0}
+{"bench": "host", "object": "kv", "tiles": 1024, "MB": 268, "evict_plan_us": 1219.7, "evict_commit_us": 2403.0, "prefetch_plan_us": 1159.0, "prefetch_commit_us": 670.2, "copy_us_each": 5198.5, "copy_GBps": 51.6}
+{"bench": "borrow", "world": 8, "hot_tiles_borrowed": 236, "wanted": 236, "borrow_us": 1139.5, "hot_place_us": 5.9, "lend_us_median_lender": 6.5, "begin_epoch_us": 1.8, "note": "borrow includes waiting for the lenders to publish"}

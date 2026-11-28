@@ -1,0 +1,4 @@
+{"bench": "env", "gpu": "NVIDIA B300 SXM6 AC", "torch": "2.13.0+cu132", "page_bytes": 2097152}
+{"bench": "lookup", "object": "recv_x", "tiles": 352, "tile_bytes": 1835008, "MB": 646, "paged_us": 226.1, "dense_us": 320.8, "paged_GBps": 5713.6, "dense_GBps": 4026.6, "overhead_pct": -29.53, "per_row_lookup_us": 243.3}
+{"bench": "lookup", "object": "kv", "tiles": 4000, "tile_bytes": 262144, "MB": 1049, "paged_us": 346.4, "dense_us": 392.2, "paged_GBps": 6054.1, "dense_GBps": 5347.0, "overhead_pct": -11.68, "per_row_lookup_us": 558.9}
+{"bench": "borrow", "world": 8, "hot_tiles_borrowed": 236, "wanted": 236, "borrow_us": 16.1, "hot_place_us": 6.0, "lend_us_median_lender": 6.4, "begin_epoch_us": 1.4, "note": "borrow timed after every lender published (no waiting)"}

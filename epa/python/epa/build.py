@@ -12,8 +12,11 @@ BUILD = Path(os.environ.get('EPA_BUILD_DIR', '/run/user/1008/epa_build'))
 
 
 def load(name, sources, includes=(), defines=(), verbose=False):
+    import torch
     from torch.utils.cpp_extension import load as _load
-    d = BUILD / name
+    # one build directory per torch version: environments with different torch builds must not share
+    # (or wait on each other's locks for) the same compiled extension
+    d = BUILD / f'{name}.torch{torch.__version__}'
     d.mkdir(parents=True, exist_ok=True)
     flags = ['-O3', '-std=c++20', '--expt-relaxed-constexpr', '-lineinfo',
              '-gencode=arch=compute_103a,code=sm_103a'] + [f'-D{x}' for x in defines]

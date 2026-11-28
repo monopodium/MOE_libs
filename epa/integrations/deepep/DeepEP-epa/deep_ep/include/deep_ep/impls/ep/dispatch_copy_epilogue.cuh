@@ -6,6 +6,7 @@
 #include <deep_ep/layout/ep/epa.cuh>
 #include <deep_ep/layout/ep/epa_out.cuh>
 #include <deep_ep/layout/ep/epa_seg.cuh>
+#include <deep_ep/layout/ep/epa_ttp.cuh>
 #include <deep_ep/layout/ep/token.cuh>
 #include <deep_ep/layout/ep/workspace.cuh>
 
@@ -20,7 +21,6 @@ template <bool kDoExpand, bool kCachedMode, bool kDoZeroPadding,
           int kNumMaxTokensPerRank,
           int kNumExperts, int kNumTopk, int kExpertAlignment,
           int kEPACap, int kEPAPool, int64_t kEPATables,   // EPArena (see dispatch.cuh); kEPACap < 0: upstream layout
-          int kEPAOutP, int kEPAOutPages,                  // paged expanded output (epa_out.cuh); 0: off
           int kNumRanks = kNumScaleoutRanks * kNumScaleupRanks,
           int kNumThreads = kNumWarps * 32,
           int kNumMaxTokensPerChannel = math::constexpr_ceil_div(kNumMaxTokensPerRank, kNumChannels),
@@ -38,7 +38,14 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             const int recv_sf_token_stride, const int recv_sf_hidden_stride,
                             const int scaleout_rank_idx, const int scaleup_rank_idx,
                             void* const* epa_peer_buffers,
-                            int* epa_out_meta) {
+                            int* epa_seg) {   // EPArena segment header (epa/segment.cuh), or nullptr
+    // EPArena segment: header read once (the page table was written by the dispatch kernel)
+    const auto* ttp = kDoExpand and not kCachedMode ? layout::EPATTP::from(epa_seg) : nullptr;
+    const auto seg_view = ::epa::SegmentView(kDoExpand and not kCachedMode and ttp == nullptr ? epa_seg : nullptr);
+    // EPArena two-table pool: received rows go through recv_x's tile map (own pages, or a lender's)
+    ::epa::ttp::ObjView ttp_rx;
+    if (ttp != nullptr) ttp_rx = ::epa::ttp::PoolView(ttp->pool).object(ttp->recv_x);
+
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
     const auto warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
@@ -146,39 +153,13 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
         // Calculate target indices in the tensor
         constexpr int kMetadataStride = 2 + kNumTopk;
         int dst_tensor_idx = -1;
-        int dst_y_idx = -1;   // the row combine reads in y (paged output: the tile's y page)
         if (not kDoExpand and ptx::elect_one_sync()) {
-            if constexpr (kEPAOutP < 0) {
-                // Paged normal layout: row j of source s goes to its page j / P, at row j % P
-                constexpr int kP = -kEPAOutP;
-                const auto out = layout::EPAOutLayout{epa_out_meta, kNumScaleupRanks, kEPAOutPages, kP};
-                const int j = i - current_rank_start, q = j / kP;
-                if (q < out.avail()[current_rank_idx]) {
-                    dst_tensor_idx = out.gid(out.etable()[current_rank_idx * kEPAOutPages + q]) * kP + j % kP;
-                    dst_y_idx = out.gid(out.etable_y()[current_rank_idx * kEPAOutPages + q]) * kP + j % kP;
-                } else
-                    atomicAdd(out.dropped_rows(), 1);
-            } else {
-                dst_tensor_idx = i;
-            }
+            dst_tensor_idx = i;
         } else if (kDoExpand and kCachedMode and lane_idx < kNumTopk) {
             // Cached expand mode: read pre-computed dst_tensor_idx from metadata
             dst_tensor_idx = recv_src_metadata[i * kMetadataStride + 2 + lane_idx];
         } else if (kDoExpand and not kCachedMode and dst_expert_idx >= 0) {
-            if constexpr (kEPAOutP > 0) {
-                // Paged output: row r of the expert goes to its page r / P, at row r % P
-                const auto out = layout::EPAOutLayout{epa_out_meta, kNumExpertsPerRank, kEPAOutPages, kEPAOutP};
-                const int r = atomicAdd(out.cnt() + dst_expert_idx, 1);
-                const int q = r / kEPAOutP;
-                if (q < out.avail()[dst_expert_idx]) {
-                    dst_tensor_idx = out.gid(out.etable()[dst_expert_idx * kEPAOutPages + q]) * kEPAOutP + r % kEPAOutP;
-                    dst_y_idx = out.gid(out.etable_y()[dst_expert_idx * kEPAOutPages + q]) * kEPAOutP + r % kEPAOutP;
-                } else {
-                    atomicAdd(out.dropped_rows(), 1);
-                }
-            } else {
-                dst_tensor_idx = atomicAdd(psum_num_recv_tokens_per_expert + dst_expert_idx, 1);
-            }
+            dst_tensor_idx = atomicAdd(psum_num_recv_tokens_per_expert + dst_expert_idx, 1);
         }
         __syncwarp();
 
@@ -195,12 +176,14 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
         }
 
         // Issue TMA stores for data
-        if ((kDoExpand or kEPAOutP < 0) ? (dst_tensor_idx >= 0) : ptx::elect_one_sync()) {
+        if (kDoExpand ? (dst_tensor_idx >= 0) : ptx::elect_one_sync()) {
             void* dst = math::advance_ptr(recv_x, static_cast<int64_t>(dst_tensor_idx) * kNumHiddenBytes);
-            if constexpr (kDoExpand and kEPAOutP == 0 and not kCachedMode) {
-                // EPArena segment: rows beyond C go to the ranges borrowed in the notify block
-                if (epa_out_meta != nullptr)
-                    dst = layout::EPASeg{epa_out_meta}.row(dst_tensor_idx, recv_x, kNumHiddenBytes);
+            if constexpr (kDoExpand and not kCachedMode) {
+                // EPArena segment: logical row -> its page (own, or lent by another GPU this call)
+                if (ttp != nullptr)
+                    dst = ttp_rx.row(dst_tensor_idx);
+                else if (seg_view.enabled())
+                    dst = seg_view.row(dst_tensor_idx, recv_x, kNumHiddenBytes);
             }
             if (dst != nullptr) {
                 ptx::tma_store_1d(dst, tma_buffer.get_hidden_ptr(), kNumHiddenBytes);
@@ -269,13 +252,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
 
             // Write reduction source indices
             if (kDoExpand and lane_idx < kNumTopk)
-                recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = kEPAOutP > 0 ? dst_y_idx : dst_tensor_idx;
-            // Paged normal layout: the row's page row in slot 0 (combine reads y through it)
-            if constexpr (not kDoExpand and kEPAOutP < 0) {
-                const int phys = __reduce_max_sync(0xffffffff, dst_y_idx);
-                if (lane_idx < kNumTopk)
-                    recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = lane_idx == 0 ? phys : -1;
-            }
+                recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = dst_tensor_idx;
             __syncwarp();
         }
     }
@@ -302,7 +279,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     }
 
     // Zero padding: clear the alignment gaps between experts in the expanded output
-    if constexpr (kDoZeroPadding and kDoExpand and kEPAOutP == 0) {
+    if constexpr (kDoZeroPadding and kDoExpand) {
         // Wait for last TMA store from main loop to complete
         ptx::tma_store_wait();
         __syncwarp();
@@ -393,18 +370,6 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
 
             // Try to fill the next one
             pad_idx += kNumSMs * kNumWarps;
-        }
-    }
-
-    // Paged output stats (off the critical path): pages held now, most held
-    if constexpr (kEPAOutP != 0) {
-        if (sm_idx == 0 and thread_idx == 0) {
-            constexpr int kKeys = kEPAOutP < 0 ? kNumScaleupRanks : kNumExpertsPerRank;
-            const auto out = layout::EPAOutLayout{epa_out_meta, kKeys, kEPAOutPages, kEPAOutP < 0 ? -kEPAOutP : kEPAOutP};
-            int total = 0;
-            for (int e = 0; e < kKeys; ++ e) total += out.held_e()[e];
-            *out.held() = total;
-            *out.max_held() = max(*out.max_held(), total);
         }
     }
 

@@ -70,12 +70,18 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
         (kNumValidTopk <= 2 or topk_slot_idx[2] < 0);
     EP_STATIC_ASSERT(kNumValidTopk > 0, "Invalid top-k");
 
+    // Source rows, looked up once per token (a lookup may read a page table), not per chunk
+    vec_t* src_ptrs[kNumValidTopk];
+    #pragma unroll
+    for (int k = 0; k < kNumValidTopk; ++ k)
+        src_ptrs[k] = topk_slot_idx[k] >= 0 ? get_src_buffer_ptr_func(topk_slot_idx[k]) : nullptr;
+
     if (enable_hadd_bypass) {
         #pragma unroll 1
         for (int i = 0; i < kHiddenVec / (kUnrollFactor * 32); ++ i) {
             // Read values 0
             const auto slot_0 = topk_slot_idx[0];
-            const auto src_base_ptr_0 = get_src_buffer_ptr_func(slot_0);
+            const auto src_base_ptr_0 = src_ptrs[0];
             vec_t values_0[kUnrollFactor] = {};
             #pragma unroll
             for (int j = 0; j < kUnrollFactor; ++ j) {
@@ -86,7 +92,7 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
             // Read values 1
             vec_t values_1[kUnrollFactor] = {};
             const auto slot_1 = kNumValidTopk == 1 ? -1 : topk_slot_idx[1];
-            const auto src_base_ptr_1 = get_src_buffer_ptr_func(slot_1);
+            const auto src_base_ptr_1 = kNumValidTopk == 1 ? nullptr : src_ptrs[kNumValidTopk == 1 ? 0 : 1];
             #pragma unroll
             for (int j = 0; j < kUnrollFactor; ++ j) {
                 values_1[j] = ptx::ldg_with_ge_pred(
@@ -136,7 +142,7 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                     break;
 
                 // Read values
-                const auto src_base_ptr = get_src_buffer_ptr_func(topk_slot_idx[k]);
+                const auto src_base_ptr = src_ptrs[k];
                 vec_t values[kUnrollFactor] = {};
                 #pragma unroll
                 for (int j = 0; j < kUnrollFactor; ++ j) {

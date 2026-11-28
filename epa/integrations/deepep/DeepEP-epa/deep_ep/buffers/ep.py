@@ -308,6 +308,10 @@ class EPBuffer(BufferBase):
 
         # EPArena segment: room for EP_EPA_SEG_BYTES more at the tail of the buffer (2 MB-aligned)
         num_bytes += (int(os.environ.get('EP_EPA_SEG_BYTES', 0)) + (2 << 20) - 1) // (2 << 20) * (2 << 20)
+        # EPArena two-table pool: the buffer is the whole pool (EP_TTP_POOL_BYTES, at least DeepEP's own size)
+        self.ep_num_bytes = num_bytes   # DeepEP's own size: the pool's EP buffer object
+        if int(os.environ.get('EP_TTP_POOL_BYTES', 0)) > 0:
+            num_bytes = max(num_bytes, (int(os.environ['EP_TTP_POOL_BYTES']) + (2 << 20) - 1) // (2 << 20) * (2 << 20))
         if os.environ.get('EP_BUFFER_DEBUG', 0):
             print(f'Initializing EP buffer with {num_bytes} bytes at rank EP {group.rank()}/{group.size()}')
         self.num_bytes = num_bytes

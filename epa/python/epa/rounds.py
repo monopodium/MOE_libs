@@ -30,6 +30,7 @@ class RoundPlan:
     counts: torch.Tensor   # [K, keys] rows of each key per round; each row 16-byte aligned
     rows: torch.Tensor     # [K] int32 rows per round
     start: torch.Tensor    # [K] int64 first row of each round (c * W)
+    nonempty: torch.Tensor | None = None   # [K] bool rows > 0 (IF-node predicates, no compare kernel)
 
     def rows_1(self, c: int) -> torch.Tensor:
         """Device [1] rows of round c (the predicate of its IF node)."""
@@ -39,12 +40,16 @@ class RoundPlan:
         """Device [1] byte offset of round c's first row in an array that holds every row."""
         return base_1 + self.start[c:c + 1] * row_bytes
 
-    def slice(self, src: torch.Tensor, c: int) -> torch.Tensor:
-        """src[start_c:] as a fresh tensor of src's length (round 0: src itself).
+    def slice(self, src: torch.Tensor, c: int, out: torch.Tensor | None = None) -> torch.Tensor:
+        """src[start_c:] as a fresh tensor of src's length (round 0: src itself), or written into
+        `out` (same shape and dtype; one kernel, no index tensor).
         For per-row tables a consumer indexes from its first row (gather pointers)."""
         if c == 0:
             return src
         n = src.numel()
+        if out is not None and src.is_cuda and _slice_kernel is not None:
+            _slice_kernel[(triton_cdiv(n, 4096),)](src, out, self.start[c:c + 1], n, BLOCK=4096)
+            return out
         idx = (self.start[c] + _arange(n, src.device)).clamp_(max=n - 1)
         return src.index_select(0, idx)
 
@@ -67,8 +72,9 @@ class Rounds:
         per_key = torch.empty(k, pitch, dtype=torch.int32, device=counts.device)
         rows = torch.empty(k, dtype=torch.int32, device=counts.device)
         start = torch.empty(k, dtype=torch.int64, device=counts.device)
+        nonempty = torch.empty(k, dtype=torch.bool, device=counts.device)
         if counts.is_cuda:
-            _plan_kernel[(k,)](counts, window_1, per_key, rows, start, n_keys, pitch,
+            _plan_kernel[(k,)](counts, window_1, per_key, rows, start, nonempty, n_keys, pitch,
                                BLOCK=max(16, 1 << (n_keys - 1).bit_length()))
         else:
             w = int(window_1.reshape(()).item())
@@ -78,10 +84,11 @@ class Rounds:
             per_key[:, :n_keys] = c
             rows.copy_(c.sum(1))
             start.copy_(lo.squeeze(1))
+            nonempty.copy_(rows > 0)
         per_key = per_key[:, :n_keys]
         if per_key.dtype != counts.dtype:
             per_key = per_key.to(counts.dtype)
-        return RoundPlan(counts=per_key, rows=rows, start=start)
+        return RoundPlan(counts=per_key, rows=rows, start=start, nonempty=nonempty)
 
 
 _ARANGE: dict = {}
@@ -102,7 +109,7 @@ def _make_plan_kernel():
         return None
 
     @triton.jit
-    def kernel(counts_ptr, window_ptr, per_key_ptr, rows_ptr, start_ptr, n_keys, pitch,
+    def kernel(counts_ptr, window_ptr, per_key_ptr, rows_ptr, start_ptr, nonempty_ptr, n_keys, pitch,
                BLOCK: tl.constexpr):
         rnd = tl.program_id(0)
         k = tl.arange(0, BLOCK)
@@ -113,9 +120,33 @@ def _make_plan_kernel():
         clipped = tl.maximum(tl.minimum(end, lo + w) - tl.maximum(end - c, lo), 0)
         tl.store(per_key_ptr + rnd * pitch + k, clipped.to(tl.int32), mask=k < n_keys)
         tl.store(rows_ptr + rnd, tl.sum(clipped, 0).to(tl.int32))
+        tl.store(nonempty_ptr + rnd, tl.sum(clipped, 0) > 0)
         tl.store(start_ptr + rnd, lo)
 
     return kernel
 
 
 _plan_kernel = _make_plan_kernel()
+
+
+def triton_cdiv(a, b):
+    return (a + b - 1) // b
+
+
+def _make_slice_kernel():
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return None
+
+    @triton.jit
+    def kernel(src_ptr, out_ptr, start_ptr, n, BLOCK: tl.constexpr):
+        i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        j = tl.minimum(tl.load(start_ptr) + i, n - 1)
+        tl.store(out_ptr + i, tl.load(src_ptr + j, mask=i < n), mask=i < n)
+
+    return kernel
+
+
+_slice_kernel = _make_slice_kernel()

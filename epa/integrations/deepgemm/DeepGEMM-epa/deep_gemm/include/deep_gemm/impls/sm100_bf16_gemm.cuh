@@ -44,7 +44,8 @@ sm100_bf16_gemm_impl(int* grouped_layout,
                      const __grid_constant__ cute::TmaDescriptor tensor_map_b,
                      const __grid_constant__ cute::TmaDescriptor tensor_map_cd,
                      const __grid_constant__ epa::RowPull row_pull,
-                     const __grid_constant__ epa::RowPull row_prefetch) {
+                     const __grid_constant__ epa::RowPull row_prefetch,
+                     const __grid_constant__ epa::PageMap page_map) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     // Enlarge `BLOCK_K` for some cases
     // NOTES: this is for reducing the `umma_arrive()` overhead
@@ -192,6 +193,25 @@ sm100_bf16_gemm_impl(int* grouped_layout,
     // Dispatch warps into different roles
     if (warp_idx == 0 and cute::elect_one_sync()) {
         // TMA load warp
+        // EPArena page map on A: a copy of the scheduler runs one block ahead, so the next block's
+        // page entry is already in a register when its loads start (psum layout: block row = m * BLOCK_M)
+        const bool paged_a = page_map.on(epa::PageMap::kA);
+        // kCacheM: no look-ahead scheduler; the entry is read when the M block changes and reused
+        const bool cache_m = page_map.on(epa::PageMap::kCacheM);
+        uint32_t cached_m = 0xffffffffu;
+        int cached_page = 0;
+        auto ahead = scheduler;
+        uint32_t ahead_m = 0, ahead_n = 0, next_m0 = 0;
+        int next_page = 0;
+        const auto look_ahead = [&]() {
+            if (ahead.get_next_block(ahead_m, ahead_n)) {
+                next_m0 = ahead_m * BLOCK_M;
+                next_page = __ldg(page_map.tile_page + next_m0 / static_cast<uint32_t>(page_map.page_rows));
+            }
+        };
+        if (paged_a and not cache_m)
+            look_ahead();
+
         // Persistently schedule over blocks
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
             // Use dynamic load block M, when swap-AB is enabled
@@ -203,6 +223,23 @@ sm100_bf16_gemm_impl(int* grouped_layout,
             // The tile's rows must be in the stage before its first A load
             if (with_pull)
                 epa::RowPull::wait_ready(&pull_tiles_ready, static_cast<int>(scheduler.current_iter) + 1);
+
+            // EPArena page map: A's rows of this block sit in one page (block M <= page rows)
+            uint32_t a_page_delta = 0;
+            if (paged_a) {
+                const uint32_t P = static_cast<uint32_t>(page_map.page_rows);
+                if (cache_m) {
+                    if (m_block_idx != cached_m) {
+                        cached_m = m_block_idx;
+                        cached_page = __ldg(page_map.tile_page + m_block_idx * BLOCK_M / P);
+                    }
+                    const uint32_t m0 = m_block_idx * BLOCK_M;
+                    a_page_delta = static_cast<uint32_t>(cached_page) * P + m0 % P - m0;
+                } else {
+                    a_page_delta = static_cast<uint32_t>(next_page) * P + next_m0 % P - next_m0;
+                    look_ahead();
+                }
+            }
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
@@ -230,6 +267,7 @@ sm100_bf16_gemm_impl(int* grouped_layout,
                     m_idx += kIsMulticastOnA ? (cute::block_rank_in_cluster() * load_block_m) : 0;
                     n_idx += kIsMulticastOnA ? 0 : (cute::block_rank_in_cluster() * LOAD_BLOCK_N);
                 }
+                m_idx += a_page_delta;
 
                 // Issue TMAs
                 constexpr bool kIsBatchedMM = (kGemmType == GemmType::Batched);
@@ -411,9 +449,24 @@ sm100_bf16_gemm_impl(int* grouped_layout,
         uint32_t tma_stage_idx = 0;
 
         // Persistently schedule over blocks
+        uint32_t d_cached_m = 0xffffffffu;   // EPArena page map, kCacheM: D entry of the last M block
+        int d_cached_page = 0;
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
             auto accum_stage_idx = scheduler.current_iter % kNumEpilogueStages;
             auto accum_phase_idx = (scheduler.current_iter / kNumEpilogueStages) & 1;
+
+            // EPArena page map on D: read this block's page entry before waiting for the accumulator
+            // (kCacheM: only when the M block changes)
+            int d_page = 0;
+            if (page_map.on(epa::PageMap::kD)) {
+                if (page_map.on(epa::PageMap::kCacheM)) {
+                    if (m_block_idx != d_cached_m)
+                        d_cached_m = m_block_idx, d_cached_page = __ldg(page_map.d_table() + m_block_idx * BLOCK_M / static_cast<uint32_t>(page_map.page_rows));
+                    d_page = d_cached_page;
+                } else {
+                    d_page = __ldg(page_map.d_table() + m_block_idx * BLOCK_M / static_cast<uint32_t>(page_map.page_rows));
+                }
+            }
 
             // Wait UMMA arrival
             smem.tmem_full_barriers[accum_stage_idx].wait(accum_phase_idx);
@@ -423,8 +476,20 @@ sm100_bf16_gemm_impl(int* grouped_layout,
             const auto tmem_base_addr = accum_stage_idx * UMMA_N;
             // Whether the group offset is encoded in the flattened CD M coordinate
             constexpr bool kCDWithGroupOffset = not is_m_grouped_contiguous(kGemmType) and not is_k_grouped_contiguous(kGemmType);
-            const auto base_m_idx = scheduler.template get_global_idx<
+            auto base_m_idx = scheduler.template get_global_idx<
                 kCDWithGroupOffset, sched::IndexType::MN>(shape_m, BLOCK_M, m_block_idx);
+            // EPArena page map: D's rows of this block sit in one page (block M <= page rows).
+            // kTTP: a code <= -2 is a tile on another GPU's pool: store through that GPU's tensor map
+            // (epa::ttp y_b on a lender's page: GEMM 2 writes it over NVLink, no separate copy)
+            const cute::TmaDescriptor* cd_map = &tensor_map_cd;
+            if (page_map.on(epa::PageMap::kD)) {
+                if (page_map.on(epa::PageMap::kTTP) and d_page < 0) {
+                    const auto x = static_cast<uint32_t>(-d_page - 2);
+                    cd_map = reinterpret_cast<const cute::TmaDescriptor*>(page_map.peer_cd) + (x >> 24);
+                    d_page = static_cast<int>(x & 0xFFFFFFu);
+                }
+                base_m_idx = static_cast<uint32_t>(d_page) * page_map.page_rows + base_m_idx % page_map.page_rows;
+            }
             const auto base_n_idx = n_block_idx * BLOCK_N;
             const bool is_empty_group = is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0;
 
@@ -443,7 +508,7 @@ sm100_bf16_gemm_impl(int* grouped_layout,
                  false,
                  &smem.tmem_empty_barriers[accum_stage_idx],
                  &smem.tmem_empty_barriers[accum_stage_idx],
-                 tensor_map_cd);
+                 *cd_map);
             } else {
                 epilogue::sm100_store_cd<BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
                                          kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
@@ -457,7 +522,7 @@ sm100_bf16_gemm_impl(int* grouped_layout,
                  false,
                  &smem.tmem_empty_barriers[accum_stage_idx],
                  &smem.tmem_empty_barriers[accum_stage_idx],
-                 tensor_map_cd);
+                 *cd_map);
             }
         }
     }

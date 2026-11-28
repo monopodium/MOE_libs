@@ -38,17 +38,28 @@ struct RowPull {
     int base_row;                     // logical row of stage row 0
     int row_bytes;                    // multiple of 16
     int stage_rows;                   // rows the stage holds
+    // epa::ttp source (two-table pool): when tmap != nullptr, logical row i is read through the
+    // object's tile map (grid tile c: pool + c * tile_bytes, or a peer's pool), the call's row count
+    // is *total and the stamp epoch is the pool header's epoch; hd is then unused (any non-null pointer)
+    const int* tmap = nullptr;
+    const unsigned long long* peers = nullptr;   // pool header peer_pages[]
+    const char* pool = nullptr;                  // this GPU's pool base
+    long long tile_bytes = 0;
+    int tile_rows = 0;
+    const int* total = nullptr;
+    const unsigned* epoch = nullptr;
 
     static constexpr int kGroupRows = 2;
 
     // Host helpers
     static RowPull disabled() { return RowPull{nullptr, nullptr, nullptr, 0, 0, 0}; }
+    EPA_SEG_HD bool is_ttp() const { return tmap != nullptr; }
     EPA_SEG_HD static int64_t stamp_count(int64_t stage_rows) { return (stage_rows + kGroupRows - 1) / kGroupRows; }
     EPA_SEG_HD bool enabled() const { return hd != nullptr; }
 
 #if defined(__CUDACC__)
     __device__ __forceinline__ unsigned long long token() const {
-        const int epoch = *reinterpret_cast<volatile int*>(hd + 1);
+        const int epoch = is_ttp() ? *reinterpret_cast<const volatile int*>(this->epoch) : *reinterpret_cast<volatile int*>(hd + 1);
         return (static_cast<unsigned long long>(static_cast<unsigned>(epoch)) << 32) | static_cast<unsigned>(base_row);
     }
 
@@ -58,19 +69,29 @@ struct RowPull {
 
     // Stage rows that hold a row of this call (the rest are never copied, stamped or waited for)
     __device__ __forceinline__ int valid_rows() const {
-        return max(0, min(stage_rows, hd[5] - base_row));
+        return max(0, min(stage_rows, rows_this_call() - base_row));
     }
 
+    __device__ __forceinline__ int rows_this_call() const { return is_ttp() ? *reinterpret_cast<const volatile int*>(total) : hd[5]; }
+    // epa::ttp: logical row i through the tile map (nullptr if not mapped)
+    __device__ __forceinline__ const void* ttp_row(const int& i) const {
+        const int t = i / tile_rows, c = __ldg(tmap + t);
+        const long long r = static_cast<long long>(i - t * tile_rows) * row_bytes;
+        if (c >= 0) return pool + static_cast<long long>(c) * tile_bytes + r;
+        if (c == -1) return nullptr;
+        const int x = -c - 2;
+        return reinterpret_cast<const char*>(__ldg(peers + (x >> 24))) + static_cast<long long>(x & 0xFFFFFF) * tile_bytes + r;
+    }
     // One warp: copy the rows of group g into the stage (no fence, no stamp)
     __device__ __forceinline__ void copy_group_rows(const int& g, const int& lane) const {
         const Segment seg{hd};
-        const int total = hd[5];
+        const int total = rows_this_call();
         const int j0 = g * kGroupRows, j1 = min(j0 + kGroupRows, stage_rows);
         const int vecs = row_bytes / 16;
         constexpr int kUnroll = 16;
         for (int j = j0; j < j1; ++ j) {
             if (base_row + j >= total) break;
-            const auto src = static_cast<const int4*>(seg.row(base_row + j, seg.local_rows(), row_bytes));
+            const auto src = static_cast<const int4*>(is_ttp() ? ttp_row(base_row + j) : seg.row(base_row + j, seg.local_rows(), row_bytes));
             if (src == nullptr) continue;
             auto dst = reinterpret_cast<int4*>(static_cast<char*>(stage) + static_cast<int64_t>(j) * row_bytes);
             for (int v = lane; v < vecs; v += 32 * kUnroll) {

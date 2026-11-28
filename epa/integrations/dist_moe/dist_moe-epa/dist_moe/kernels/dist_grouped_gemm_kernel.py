@@ -12,6 +12,7 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass.cute.nvgpu import cpasync
 
+from ._tile_map import map_addr_of, offsets_tile_mapped
 from ..formats import (
     SWIGLU_CLAMP_ALPHA_DEFAULT,
     SWIGLU_CLAMP_LIMIT_DEFAULT,
@@ -1113,6 +1114,9 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
         effective_b_base_ptr = b_base_ptr
         effective_c_base_ptr = c_base_ptr
         effective_mSwigluOutputWords = mSwigluOutputWords
+        a_map = None
+        c_map = None
+        h2_map = None
         if cutlass.const_expr(USE_ACTIVATION_BUFFER):
             y_off = cutlass.Int64(
                 cute.make_tensor(output_offsets_ptr, cute.make_layout(1))[0]
@@ -1146,11 +1150,16 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                     warp_scoped_diagnostic=False,
                 )
             if cutlass.const_expr(problem_type == _WGRAD):
+                if cutlass.const_expr(self._tile_mapped['out'] or self._tile_mapped['gath']):
+                    raise ValueError("tile-mapped operands: not for the dist WGRAD kernel")
                 effective_a_base_ptr = activation_buffer_base_ptr + y_off
                 effective_b_base_ptr = activation_buffer_base_ptr + x_g_off
             else:
                 effective_a_base_ptr = activation_buffer_base_ptr + x_g_off
                 effective_c_base_ptr = activation_buffer_base_ptr + y_off
+                # int64[2] offsets carry tile maps (EPArena pool, _tile_map.py)
+                a_map = map_addr_of(gathered_offsets_ptr, self._tile_mapped['gath'])
+                c_map = map_addr_of(output_offsets_ptr, self._tile_mapped['out'])
             if cutlass.const_expr(self.mode == self.DISPATCH_SWIGLU_FWD):
                 h2_off = cutlass.Int64(
                     cute.make_tensor(swiglu_output_offsets_ptr, cute.make_layout(1))[0]
@@ -1167,6 +1176,9 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                         activation_buffer_size_bytes=activation_buffer_size_bytes,
                         warp_scoped_diagnostic=False,
                     )
+                h2_map = map_addr_of(swiglu_output_offsets_ptr, self._tile_mapped['sw'])
+                if cutlass.const_expr(h2_map is not None and not self.swiglu_emit_h1):
+                    raise ValueError("tile-mapped h2 needs the emit-h1 SwiGLU epilogue")
                 effective_mSwigluOutputWords = cute.make_tensor(
                     cute.make_ptr(
                         cutlass.Uint32,
@@ -1211,6 +1223,7 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                     padding_row_addr_i64=padding_row_ptr,
                     a_local_addr_i64=gather_base_ptr,
                     stride_am_elems=gather_stride,
+                    dst_map_addr=a_map,
                     gather_tile_idx_smem_ptr=gather_tile_idx_smem_ptr,
                     split_sizes=split_sizes,
                     elem_size_bytes_a=gather_elem_size,
@@ -1293,6 +1306,7 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                     BLOCK_SIZE_K=BLOCK_SIZE_K,
                     NUM_CTAS=NUM_CTAS,
                     secondary_operands=secondary_operands,
+                    a_map_addr=a_map,
                 )
         elif warp_idx == DIST_MMA_WARP_ID:  # MMA consumer
             tmem_ptr = cute.arch.retrieve_tmem_ptr(
@@ -1456,7 +1470,10 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                         effective_c_base_ptr,
                         M,
                         c_s0,
+                        h1_map=c_map,
+                        h2_map=h2_map,
                     ),
+                    c_map_addr=c_map,
                 )
             # TMEM dealloc handshake (epilog warps).
             if warp_idx == DIST_EPILOG_WARP_IDS[0]:
@@ -1797,10 +1814,15 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
         # tensormap update inherits from the base machinery. Addresses
         # are 128-byte aligned by host construction.
         effective_a_base_ptr = a_base_ptr
+        a_map = None
+        dz_map = None
+        h1_map = None
         if cutlass.const_expr(USE_ACTIVATION_BUFFER):
             x_off = cutlass.Int64(
                 cute.make_tensor(input_offsets_ptr, cute.make_layout(1))[0]
             )
+            # int64[2] offsets carry tile maps (EPArena pool, _tile_map.py)
+            a_map = map_addr_of(input_offsets_ptr, self._tile_mapped['inp'])
             if (cute.arch.block_idx()[0] == 0) & (tidx == 0):
                 _require_valid_activation_buffer_range(
                     byte_offset=x_off,
@@ -1840,6 +1862,8 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
             )
             swiglu_dz_base_ptr = activation_buffer_base_ptr + dz_off
             swiglu_h1_base_ptr = activation_buffer_base_ptr + h1_off
+            dz_map = map_addr_of(swiglu_dz_offsets_ptr, self._tile_mapped['dz'])
+            h1_map = map_addr_of(swiglu_h1_offsets_ptr, self._tile_mapped['h1'])
 
         if warp_idx < len(DIST_EPILOG_WARP_IDS):
             cute.arch.setmaxregister_increase(168)  # WG0: epilog
@@ -1907,6 +1931,7 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                     BLOCK_SIZE_N=BLOCK_SIZE_N,
                     BLOCK_SIZE_K=BLOCK_SIZE_K,
                     NUM_CTAS=NUM_CTAS,
+                    a_map_addr=a_map,
                 )
         elif warp_idx == DIST_MMA_WARP_ID:  # MMA consumer
             tmem_ptr = cute.arch.retrieve_tmem_ptr(
@@ -2043,6 +2068,9 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
                     h1_s0=swiglu_h1_s0,
                     dxy_base_ptr=effective_a_base_ptr,
                     dxy_s0=a_s0,
+                    dz_map=dz_map,
+                    h1_map=h1_map,
+                    dxy_map=a_map,
                     K=K,
                     local_rank=local_rank,
                     producer_tidx=tidx - cutlass.Int32(GATHER_WARP_IDS[0] * 32),
@@ -2135,6 +2163,17 @@ class DistGroupedGemmKernel(CombineScatterMixin, GroupedGemmKernel):
         with 384 threads/CTA."""
         import cutlass.utils.blackwell_helpers as sm100_utils
 
+        # which activation offsets are int64[2] [offset, tile map] (trace time, _tile_map.py)
+        self._tile_mapped = {
+            'out': offsets_tile_mapped(output_offsets),
+            'gath': offsets_tile_mapped(gathered_offsets),
+            'inp': offsets_tile_mapped(input_offsets),
+            'sw': offsets_tile_mapped(swiglu_output_offsets),
+            'dz': offsets_tile_mapped(swiglu_dz_offsets),
+            'h1': offsets_tile_mapped(swiglu_h1_offsets),
+        }
+        if cutlass.const_expr(self.SWAP_AB and any(self._tile_mapped.values())):
+            raise ValueError("tile-mapped operands do not support SWAP_AB")
         tensor_a, tensor_b = _swap_if(self.SWAP_AB, tensor_a, tensor_b)
         a_base_ptr, b_base_ptr = _swap_if(self.SWAP_AB, a_base_ptr, b_base_ptr)
         (a_s0, a_s1), (b_s0, b_s1) = _swap_if(

@@ -1,0 +1,2 @@
+{"tag": "probe_up", "mode": "upstream", "mem_fraction_static": 0.25, "clean": true, "rc": 0, "start": "18:15:52", "end": "18:19:57", "kv_tokens_per_rank": 520320, "distmoe_ctx_GiB": 9.51, "avail_after_init_GB": 192.15, "bench_args": "", "bench_error": "list index out of range"}
+{"tag": "probe_epa", "mode": "epa", "mem_fraction_static": 0.25, "clean": true, "rc": 0, "start": "18:20:05", "end": "18:25:40", "kv_tokens_per_rank": 585984, "distmoe_ctx_GiB": 3.5, "avail_after_init_GB": 183.31, "bench_args": "", "bench_error": "list index out of range"}

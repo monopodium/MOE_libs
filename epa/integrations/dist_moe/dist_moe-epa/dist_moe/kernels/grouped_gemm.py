@@ -17,6 +17,7 @@ per-function ``# noqa: C901`` because flake8 (the lint backend used
 in this repo) does not honor file-level per-rule disables.
 """
 
+from ._tile_map import range_bytes as _tm_range_bytes
 import threading
 
 import cutlass
@@ -58,6 +59,11 @@ from .tile_scheduler import _DGRAD, _FPROP, _WGRAD
 # They validate inputs, allocate the persistent workspace, and dispatch the
 # cached CuTe kernel.
 # ===========================================================================
+
+
+def _tile_rows() -> int:
+    from ._tile_map import TILE_ROWS
+    return TILE_ROWS
 
 
 def _validate_inputs(
@@ -792,7 +798,7 @@ def grouped_gemm_wgrad(
     if use_ab:
         a_offset_cute = from_dlpack(dy_offset_t, assumed_align=8)
         b_offset_cute = from_dlpack(x_offset_t, assumed_align=8)
-        activation_buffer_size_bytes = activation_buffer.nbytes
+        activation_buffer_size_bytes = _tm_range_bytes(activation_buffer)
     else:
         a_offset_cute = _dummy_offset_cute(x.device)
         b_offset_cute = _dummy_offset_cute(x.device)
@@ -900,6 +906,8 @@ def grouped_gemm_wgrad(
         use_ab,
         output_accum,
         conditional_execution.dtype if conditional_execution is not None else None,
+        # int64[2] offsets carry tile maps (_tile_map.py)
+        (dy_offset_t.numel(), x_offset_t.numel(), _tile_rows()) if use_ab else None,
     )
     compiled = _compile_or_get(
         cache_key,

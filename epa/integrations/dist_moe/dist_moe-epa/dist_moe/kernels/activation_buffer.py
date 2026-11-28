@@ -13,6 +13,7 @@ CUTLASS-dependent staging shapes and device-side ``@cute.jit`` views live in
 ``activation_buffer_kernel``.
 """
 
+from ._tile_map import range_bytes as _tm_range_bytes
 import functools
 
 import torch
@@ -185,7 +186,7 @@ def prepare_activation_buffer_launch(
             device=device,
         )
         activation_buffer_base_ptr = activation_buffer.data_ptr()
-        activation_buffer_size_bytes = activation_buffer.nbytes
+        activation_buffer_size_bytes = _tm_range_bytes(activation_buffer)
         offsets = activation_offsets
     else:
         if activation_offsets is not None:
