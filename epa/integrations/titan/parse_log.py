@@ -26,6 +26,12 @@ steps = [steps[s] for s in sorted(steps)]
 late = [s for s in steps if s['step'] > warmup]
 dev = [float(x) for x in re.findall(r'DEVMEM rank=\d+ peak_GiB=([\d.]+)', text)]
 err = re.findall(r'\[rank0\]:\s*(\w+(?:Error|Exception)[^\n]*)', text)
+alloc = {}
+for rk, st, rt in re.findall(r'ALLOC rank=(\d+) step=(\d+) retries=(\d+)', text):
+    alloc[int(st)] = max(alloc.get(int(st), 0), int(rt))   # max over ranks
+for s in steps:
+    if s['step'] in alloc:
+        s['alloc_retries'] = alloc[s['step']]
 rec = dict(tag=tag, rc=rc, args=args, failed=rc != 0 or not steps, error=err[-1][:300] if err else None,
            n_steps=len(steps), warmup=warmup,
            tps_mean=round(sum(s['tps'] for s in late) / len(late), 1) if late else None,
@@ -34,5 +40,6 @@ rec = dict(tag=tag, rc=rc, args=args, failed=rc != 0 or not steps, error=err[-1]
            dev_peak_GiB=max(dev) if dev else None,   # whole GPU (NVML), max over ranks: includes DistMOE buffers
            dev_ranks=len(dev),
            loss_first=steps[0]['loss'] if steps else None, loss_last=steps[-1]['loss'] if steps else None,
+           alloc_retries_total=sum(alloc.values()) if alloc else None,
            steps=steps)
 print(json.dumps(rec))

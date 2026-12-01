@@ -1,0 +1,41 @@
+{
+ "note": "eager, 15 layers, max 32 documents, mean over 8 ranks and steps 4-12; ms per step; moe_bwd_rec/keep = DistMOE backward time of layers that recompute / keep their checkpoint (count in _n)",
+ "runs": {
+  "J_L15_basefull": {
+   "total": 731.474,
+   "fwd": 124.701,
+   "ac": 45.58,
+   "moe_bwd_rec": 9.012,
+   "moe_bwd_rec_n": 1.0,
+   "moe_bwd_keep": 64.233,
+   "moe_bwd_keep_n": 11.0,
+   "opt": 135.642,
+   "rank": 3.6,
+   "step": 10.4
+  },
+  "J_L15_epasmall": {
+   "total": 699.672,
+   "fwd": 112.033,
+   "ac": 0.0,
+   "moe_bwd_rec": 101.103,
+   "moe_bwd_rec_n": 12.0,
+   "moe_bwd_keep": 0.0,
+   "moe_bwd_keep_n": 0.0,
+   "opt": 135.426,
+   "rank": 4.4,
+   "step": 8.0
+  },
+  "J_L15_epapool6.5": {
+   "total": 696.419,
+   "fwd": 115.078,
+   "ac": 0.0,
+   "moe_bwd_rec": 77.275,
+   "moe_bwd_rec_n": 9.0,
+   "moe_bwd_keep": 18.384,
+   "moe_bwd_keep_n": 3.0,
+   "opt": 135.13,
+   "rank": 5.6,
+   "step": 8.8
+  }
+ }
+}

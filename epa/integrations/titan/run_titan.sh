@@ -14,6 +14,19 @@
 #                         run each that counts the MoE layers recomputing (TT_DIAG=1)
 #   run_titan.sh gdepth   E: no activation checkpointing; add layers until the run fails, for baseline,
 #                         baseline-min and EPA small
+#   run_titan.sh calib    H: 8 layers, EPA's pool lowered until its whole-GPU peak matches baseline's
+#                         (D: EPA at pool 11.625 peaked 2.7 GiB above baseline); 3 runs each of baseline,
+#                         EPA pool 8.875 and 9.5, plus eager runs counting the recomputing MoE layers
+#   run_titan.sh acretry  I: experiment C's baseline at 16 layers with attn and full activation
+#                         checkpointing again (eager, as C), with PyTorch allocator retries per step (TT_ALLOC=1)
+#   run_titan.sh prof15   J: G's configs at 15 layers again, eager with the same document cap, timing each
+#                         step's phases on the GPU (TT_PROF=1): forward, activation-checkpointing recompute,
+#                         DistMOE backward with and without its own recompute, optimizer
+#   run_titan.sh g15s8    K: G again with baseline's scratch_capacity_factor 8 (any routing fits; 4 is
+#                         torchtitan's default). Baseline runs with full activation checkpointing; if it does
+#                         not fit, its activation slot is lowered until it does. EPA's pool is then set so its
+#                         whole-GPU peak matches baseline's (G: the peak moves 1:1 with the pool). One run each of
+#                         baseline, EPA small and that EPA pool, plus eager runs counting MoE recompute
 #   run_titan.sh g15      G: 15 layers, where baseline does not fit even when every MoE layer recomputes
 #                         (E). EPA's pool is raised from 3 GiB in 0.5 GiB steps while it fits; then 3 runs
 #                         each of EPA small, EPA with the largest pool that fit, and baseline with attn and
@@ -25,7 +38,7 @@
 H=$(cd "$(dirname "$0")" && pwd)
 export CUDA_HOME=/home/Shuang/envs/cuda132 PATH=/home/Shuang/envs/cuda132/bin:$PATH
 export DISTMOE_EPA_ALIGN=${DISTMOE_EPA_ALIGN:-1} DISTMOE_EPA_TILE=16
-case $1 in speed|gdepth|g15) export DISTMOE_EPA_ALIGN=0 TT_GRAPH=1;; esac
+case $1 in speed|gdepth|g15|calib|prof15|g15s8) export DISTMOE_EPA_ALIGN=0 TT_GRAPH=1;; esac
 STAGE=$1
 LOG=/run/user/1008/titan; OUT=$H/results/titan_$STAGE.jsonl; mkdir -p $LOG $H/results
 foreign() { for p in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader | sort -u); do u=$(ps -o user= -p $p 2>/dev/null); [ -n "$u" ] && [ "$u" != "$(whoami)" ] && echo "$u $p"; done; }
@@ -109,5 +122,44 @@ g15)
   done
   run G_L15_epasmall_count       PKG=epa TT_LAYERS=15 $EPA_SMALL TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10
   run G_L15_epapool${best}_count PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$best TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10 ;;
+calib)
+  for r in 1 2 3; do
+    run H_baseline_r$r PKG=baseline
+    for P in 8.875 9.5; do run H_epapool${P}_r$r PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=$P; done
+  done
+  for P in 8.875 9.5; do run H_epapool${P}_count PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=$P TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10; done ;;
+acretry)
+  for ac in attn full; do run I_baseline_L16_${ac} PKG=baseline TT_LAYERS=16 TT_AC=$ac TT_STEPS=20 TT_ALLOC=1; done
+  run I_epasmall_L16_none PKG=epa $EPA_SMALL TT_LAYERS=16 TT_AC=none TT_STEPS=20 TT_ALLOC=1 ;;
+prof15)
+  P="TT_LAYERS=15 TT_GRAPH=0 TT_MAXDOC=32 TT_PROF=1 TT_STEPS=12"
+  run J_L15_basefull PKG=baseline TT_AC=full $P
+  run J_L15_epasmall PKG=epa $EPA_SMALL $P
+  run J_L15_epapool6.5 PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=6.5 $P ;;
+g15s8)
+  peak() { python3 -c "import json; r=[json.loads(l) for l in open('$OUT') if json.loads(l)['tag']=='$1'][-1]; print(r['dev_peak_GiB'])"; }
+  B="PKG=baseline TT_LAYERS=15 TT_AC=full TT_SCRATCH=8"
+  if run K_L15_base8_probe $B TT_STEPS=10; then BS=""; BTAG=base8
+  else
+    BS=none
+    for SL in 8.625 8.125 7.625 7.125 6.625 6.125 5.125 4.125 3.125; do
+      run K_L15_base8_slot${SL}_probe $B TT_SLOT_GIB=$SL TT_STEPS=10 && { BS=$SL; break; }
+    done
+    [ $BS = none ] && { echo "baseline with scratch 8 does not fit at 15 layers"; exit 1; }
+    BTAG=base8_slot$BS; B="$B TT_SLOT_GIB=$BS"
+  fi
+  echo "baseline config: $B"
+  for r in 1; do run K_L15_${BTAG}_r$r $B; done
+  BP=$(python3 -c "import json; v=[json.loads(l)['dev_peak_GiB'] for l in open('$OUT') if json.loads(l)['tag'].startswith('K_L15_${BTAG}_r')]; print(max(v))")
+  # G: EPA pool 3 GiB peaks at 264.96 GiB and the peak moves 1:1 with the pool; round down to 1/8 GiB
+  P=$(python3 -c "print(max(3.0, int((3.0 + $BP - 264.96) * 8) / 8))")
+  echo "baseline peak $BP GiB -> EPA pool $P GiB"
+  for r in 1; do
+    run K_L15_epasmall_r$r PKG=epa TT_LAYERS=15 $EPA_SMALL
+    run K_L15_epapool${P}_r$r PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$P
+  done
+  C="TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10"
+  run K_L15_${BTAG}_count $B $C
+  run K_L15_epapool${P}_count PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$P $C ;;
 esac
 echo "TITAN $STAGE DONE"

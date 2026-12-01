@@ -15,6 +15,8 @@ Settings (environment):
   TT_GRAPH=1    capture forward + backward in one CUDA graph (default: eager)
   TT_MAXDOC     documents per microbatch bound (CUDA graphs need one; default 32 with TT_GRAPH=1,
                 as torchtitan's 671B Dist-MoE recipe, else unbounded)
+  TT_PROF=1     per-step GPU time by phase (eager, DistMOE only; PROF lines, see _phase_timer)
+  TT_ALLOC=1    print PyTorch allocator retries per step (ALLOC lines)
   TT_DIAG=1     count the MoE layer calls that recompute in backward (eager only), printed at exit
   TT_SLOTF      baseline's activation_slot_capacity_factor (default 1.0; 0: minimum slot, every layer recomputes)
   TT_SLOT_GIB   baseline's activation_slot_bytes in GiB (replaces TT_SLOTF)
@@ -120,13 +122,140 @@ def _recompute_counter():
     atexit.register(report)
 
 
+def _alloc_retry_counter():
+    """PyTorch caching-allocator retries per training step: a retry is an allocation that found no
+    free cached block, so the allocator freed its cache and asked CUDA again (slow, synchronizing).
+    Printed per step as 'ALLOC rank=<r> step=<s> retries=<n> ooms=<n>' (counts within that step)."""
+    import torch
+    from torchtitan.trainer import Trainer
+    rank = int(os.environ['LOCAL_RANK'])
+    orig = Trainer.train_step
+    state = dict(step=0)
+
+    def train_step(self, *a, **k):
+        s0 = torch.cuda.memory_stats()
+        out = orig(self, *a, **k)
+        s1 = torch.cuda.memory_stats()
+        state['step'] += 1
+        print(f"ALLOC rank={rank} step={state['step']} "
+              f"retries={s1.get('num_alloc_retries', 0) - s0.get('num_alloc_retries', 0)} "
+              f"ooms={s1.get('num_ooms', 0) - s0.get('num_ooms', 0)}", flush=True)
+        return out
+    Trainer.train_step = train_step
+
+
+def _phase_timer():
+    """Where a step's GPU time goes (eager only), from CUDA events, printed per step as
+    'PROF rank=<r> step=<s> total=<ms> fwd=<ms> ac=<ms> moe_bwd_rec=<ms>/<n> moe_bwd_keep=<ms>/<n> opt=<ms>':
+      fwd           transformer blocks called outside backward (the forward pass)
+      ac            transformer blocks called inside backward: torchtitan's activation checkpointing
+                    recomputing them
+      moe_bwd_rec   DistMOE backward calls of layers that recompute (their own forward redone), time/count
+      moe_bwd_keep  DistMOE backward calls of layers whose checkpoint was kept, time/count
+      opt           the optimizer step
+    A MoE layer's recompute cost = mean(moe_bwd_rec) - mean(moe_bwd_keep). Needs TT_DIAG=1 (the per-call
+    recompute flags, in forward order; backward visits the layers in reverse)."""
+    import torch
+    import dist_moe.api as api
+    from torchtitan.trainer import Trainer
+    from torchtitan.models.common.decoder import TransformerBlock
+    from torchtitan.components.optim import OptimizersContainer
+    import dist_moe._activation_buffer as ab
+    rank = int(os.environ['LOCAL_RANK'])
+    ev = []                       # (kind, start event, end event)
+    moe_bwd = []                  # (start, end) per DistMOE backward call, in call order
+    step = dict(n=0)
+    inside = dict(moe=False)
+
+    def timed(kind, fn):
+        def run(*a, **k):
+            s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s.record()
+            out = fn(*a, **k)
+            e.record()
+            ev.append((kind, s, e))
+            return out
+        return run
+
+    from torchtitan.models.deepseek_v3.model import DeepSeekV3TransformerBlock
+    for cls in {TransformerBlock, DeepSeekV3TransformerBlock}:   # the subclass overrides forward
+        if 'forward' not in cls.__dict__:
+            continue
+
+        def block_forward(self, *a, _blk=cls.__dict__['forward'], **k):
+            kind = 'ac' if torch._C._current_graph_task_id() != -1 else 'fwd'
+            return timed(kind, _blk)(self, *a, **k)
+        cls.forward = block_forward
+
+    for cls in (api._Bf16Autograd, api._RegisteredBf16Autograd):
+        orig = cls.backward
+
+        def backward(ctx, *g, _orig=orig):
+            if inside['moe']:                       # nested call: counted by the outer one
+                return _orig(ctx, *g)
+            inside['moe'] = True
+            s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s.record()
+            try:
+                out = _orig(ctx, *g)
+            finally:
+                inside['moe'] = False
+            e.record()
+            moe_bwd.append((s, e))
+            return out
+        cls.backward = staticmethod(backward)
+
+    opt = OptimizersContainer.step
+    OptimizersContainer.step = lambda self, *a, **k: timed('opt', opt)(self, *a, **k)
+
+    flags = []
+    plan_orig = ab.get_forward_plan
+
+    def plan(*a, **k):
+        p = plan_orig(*a, **k)
+        flags.append(p.need_recompute)
+        return p
+    ab.get_forward_plan = plan
+
+    train = Trainer.train_step
+
+    def train_step(self, *a, **k):
+        ev.clear(); moe_bwd.clear(); flags.clear()
+        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        s.record()
+        out = train(self, *a, **k)
+        e.record()
+        torch.cuda.synchronize()
+        step['n'] += 1
+        tot = {'fwd': 0.0, 'ac': 0.0, 'opt': 0.0}
+        for kind, a0, a1 in ev:
+            tot[kind] += a0.elapsed_time(a1)
+        rec = [bool(f.item()) for f in flags][::-1]   # backward order
+        r_ms = k_ms = 0.0; r_n = k_n = 0
+        for i, (a0, a1) in enumerate(moe_bwd):
+            t = a0.elapsed_time(a1)
+            if i < len(rec) and rec[i]:
+                r_ms += t; r_n += 1
+            else:
+                k_ms += t; k_n += 1
+        print(f"PROF rank={rank} step={step['n']} total={s.elapsed_time(e):.2f} fwd={tot['fwd']:.2f} "
+              f"ac={tot['ac']:.2f} moe_bwd_rec={r_ms:.2f}/{r_n} moe_bwd_keep={k_ms:.2f}/{k_n} "
+              f"opt={tot['opt']:.2f}", flush=True)
+        return out
+    Trainer.train_step = train_step
+
+
 _torch_compat()
 if 'LOCAL_RANK' in os.environ and __name__ == '__main__':
     _device_memory_sampler()
+    if os.environ.get('TT_ALLOC') == '1':
+        _alloc_retry_counter()
     if _PKG != 'native' and os.environ.get('TT_DIAG') == '1':
         _recompute_counter()
 if _PKG == 'epa':
     _install_epa()
+if 'LOCAL_RANK' in os.environ and __name__ == '__main__' and _PKG != 'native' and os.environ.get('TT_PROF') == '1':
+    _phase_timer()
 
 
 def _remat(policy):
