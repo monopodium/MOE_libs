@@ -1,0 +1,113 @@
+#!/bin/bash
+# TorchTitan + DistMOE experiments: DeepSeek-V3 (real weights, first TT_LAYERS layers), 8 GPUs, EP 8 + FSDP 8.
+#   run_titan.sh step2    one run each of native / baseline / EPA at 8 layers (results/titan_step2.jsonl)
+#   run_titan.sh repeat   A: 3 runs each of native, baseline, EPA with the baseline's DistMOE memory
+#                         (pool 11.625 GiB) and EPA small (window 1.25, pool 3 GiB), 8 layers
+#   run_titan.sh layers   B: no activation checkpointing; add MoE layers until the run fails, for
+#                         baseline and EPA small: how many MoE layers each fits
+#   run_titan.sh ac L     C: at L layers, every activation-checkpointing policy (none, attn, full) for
+#                         baseline and EPA small: what each needs to fit and how fast it then runs
+# Second round (CUDA graphs, at most 32 documents per microbatch as torchtitan's 671B Dist-MoE recipe,
+# DISTMOE_EPA_ALIGN=0: no pad rows, the package default; A-C above ran eager with ALIGN=1):
+#   run_titan.sh speed    D: 8 layers, 3 runs each of baseline, baseline with the minimum slot (every MoE
+#                         layer recomputes), EPA small, EPA with the baseline's memory; plus one eager
+#                         run each that counts the MoE layers recomputing (TT_DIAG=1)
+#   run_titan.sh gdepth   E: no activation checkpointing; add layers until the run fails, for baseline,
+#                         baseline-min and EPA small
+#   run_titan.sh g15      G: 15 layers, where baseline does not fit even when every MoE layer recomputes
+#                         (E). EPA's pool is raised from 3 GiB in 0.5 GiB steps while it fits; then 3 runs
+#                         each of EPA small, EPA with the largest pool that fit, and baseline with attn and
+#                         full activation checkpointing; plus eager runs counting the recomputing MoE layers
+# Memory: parse_log.py records PyTorch's peak (TorchTitan's 'memory') and the whole-GPU peak from NVML
+# (dev_peak_GiB); only the latter includes DistMOE's buffers and EPA's pool.
+# CLEAN per run (as dist_moe/run_host.sh): 60 s with no other user's GPU process before, watched every
+# 2 s, redone if one appears. Logs in /run/user/1008/titan; one JSON line per run in results/titan_<stage>.jsonl.
+H=$(cd "$(dirname "$0")" && pwd)
+export CUDA_HOME=/home/Shuang/envs/cuda132 PATH=/home/Shuang/envs/cuda132/bin:$PATH
+export DISTMOE_EPA_ALIGN=${DISTMOE_EPA_ALIGN:-1} DISTMOE_EPA_TILE=16
+case $1 in speed|gdepth|g15) export DISTMOE_EPA_ALIGN=0 TT_GRAPH=1;; esac
+STAGE=$1
+LOG=/run/user/1008/titan; OUT=$H/results/titan_$STAGE.jsonl; mkdir -p $LOG $H/results
+foreign() { for p in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader | sort -u); do u=$(ps -o user= -p $p 2>/dev/null); [ -n "$u" ] && [ "$u" != "$(whoami)" ] && echo "$u $p"; done; }
+quiet60() { local n=0; while [ $n -lt 12 ]; do if [ -n "$(foreign)" ]; then n=0; else n=$((n+1)); fi; sleep 5; done; }
+cd $H
+# run NAME VAR=VALUE...: one CLEAN run; returns 0 if it trained every step
+run() { local name=$1; shift
+  if [ ! -e $LOG/done_$name ]; then
+    local ok=0
+    for a in 1 2 3 4 5 6; do
+      quiet60
+      : > $LOG/f_$name; ( while true; do foreign >> $LOG/f_$name; sleep 2; done ) & W=$!
+      t0=$(date +%T)
+      env "$@" timeout 3600 /home/Shuang/envs/titan/bin/python -m torch.distributed.run --nproc-per-node 8 \
+        --master-port $((29800 + RANDOM % 90)) titan_distmoe.py --output-dir $LOG/out_$name > $LOG/$name.txt 2>&1; rc=$?
+      kill $W; wait $W 2>/dev/null
+      # a failed run can leave workers behind: wait until this user's processes leave the GPUs
+      until [ -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | while read p; do [ "$(ps -o user= -p $p 2>/dev/null)" = "$(whoami)" ] && echo x; done)" ]; do sleep 5; done
+      [ -s $LOG/f_$name ] && { echo "$t0 $name retry (other user)"; continue; }
+      python3 $H/parse_log.py $name $LOG/$name.txt $rc "$*" >> $OUT
+      touch $LOG/done_$name; ok=1; echo "$t0 $name CLEAN rc=$rc"; break
+    done
+    [ $ok = 1 ] || { echo "$name GAVE UP"; return 2; }
+  fi
+  python3 -c "import json,sys; r=[json.loads(l) for l in open('$OUT') if json.loads(l)['tag']=='$name'][-1]; sys.exit(1 if r['failed'] else 0)"
+}
+EPA_SMALL="EPA_WINDOW=1.25 EPA_POOL_GIB=3"
+POOL_SAME=11.625   # baseline's DistMOE device buffer at 8 layers (memory plan: slots 5.625 + scratch 6.0 GiB)
+case $STAGE in
+step2)
+  for p in native baseline epa; do run s2_$p PKG=$p TT_STEPS=20; done ;;
+repeat)
+  for r in 1 2 3; do
+    run A_native_r$r   PKG=native   TT_STEPS=20
+    run A_baseline_r$r PKG=baseline TT_STEPS=20
+    run A_epasame_r$r  PKG=epa      TT_STEPS=20 EPA_POOL_GIB=$POOL_SAME
+    run A_epasmall_r$r PKG=epa      TT_STEPS=20 $EPA_SMALL
+  done ;;
+layers)
+  for p in baseline epasmall; do
+    cfg="PKG=$p"; [ $p = epasmall ] && cfg="PKG=epa $EPA_SMALL"
+    for L in $(seq ${LMIN:-13} 1 40); do
+      run B_${p}_L$L $cfg TT_LAYERS=$L TT_STEPS=10 || { echo "$p fails at $L layers"; break; }
+    done
+  done ;;
+ac)
+  L=$2
+  for p in baseline epasmall; do for ac in none attn full; do
+    cfg="PKG=$p"; [ $p = epasmall ] && cfg="PKG=epa $EPA_SMALL"
+    run C_${p}_L${L}_$ac $cfg TT_LAYERS=$L TT_AC=$ac TT_STEPS=20
+  done; done ;;
+speed)
+  for r in 1 2 3; do
+    run D_baseline_r$r PKG=baseline
+    run D_basemin_r$r  PKG=baseline TT_SLOTF=0
+    run D_epasmall_r$r PKG=epa $EPA_SMALL
+    run D_epasame_r$r  PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=$POOL_SAME
+  done
+  run D_baseline_count PKG=baseline TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10
+  run D_basemin_count  PKG=baseline TT_SLOTF=0 TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10
+  run D_epasmall_count PKG=epa $EPA_SMALL TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10
+  run D_epasame_count  PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=$POOL_SAME TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10 ;;
+gdepth)
+  for p in baseline basemin epasmall; do
+    cfg="PKG=$p"; [ $p = basemin ] && cfg="PKG=baseline TT_SLOTF=0"; [ $p = epasmall ] && cfg="PKG=epa $EPA_SMALL"
+    for L in $(seq ${LMIN:-11} 1 40); do
+      run E_${p}_L$L $cfg TT_LAYERS=$L TT_STEPS=10 || { echo "$p fails at $L layers"; break; }
+    done
+  done ;;
+g15)
+  best=3
+  for P in 3.5 4 4.5 5 5.5 6 6.5 7; do
+    run G_L15_epapool${P}_probe PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$P TT_STEPS=10 || break; best=$P
+  done
+  echo "largest EPA pool that fits at 15 layers: $best GiB"
+  for r in 1 2 3; do
+    run G_L15_epasmall_r$r         PKG=epa TT_LAYERS=15 $EPA_SMALL
+    run G_L15_epapool${best}_r$r   PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$best
+    run G_L15_baseattn_r$r         PKG=baseline TT_LAYERS=15 TT_AC=attn
+    run G_L15_basefull_r$r         PKG=baseline TT_LAYERS=15 TT_AC=full
+  done
+  run G_L15_epasmall_count       PKG=epa TT_LAYERS=15 $EPA_SMALL TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10
+  run G_L15_epapool${best}_count PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$best TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10 ;;
+esac
+echo "TITAN $STAGE DONE"
