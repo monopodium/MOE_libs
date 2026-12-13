@@ -1,0 +1,39 @@
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 75b41b9..a413477 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -6,6 +6,8 @@
+ 
+ #include <deep_gemm/common/types.cuh>
+ #include <deep_gemm/scheduler/mega_moe.cuh>
++#include <epa/window.cuh>
++#include <cstdlib>
+ 
+ #include "../runtime/runtime.hpp"
+ #include "../jit_kernels/impls/sm100_bf16_mega_moe.hpp"
+@@ -75,6 +77,25 @@ get_symm_buffer_size_for_mega_moe(
+             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+     }
+ 
++    // EPArena: size the ring for the load a rank actually receives instead of all R*T*k
++    // routed tokens (or, from 6144 tokens per rank, the whole token pool). The kernel
++    // flow-controls ring slots with its empty counters, so a smaller ring stays correct:
++    // it only has to hold the live blocks of a window of beta x T*k routed rows, and heavier
++    // routing waits on slots. DG_EPA_RING_LOAD = beta (the receiver load as a multiple of T*k).
++    if (const char* load = std::getenv("DG_EPA_RING_LOAD")) {
++        const auto num_routed = static_cast<int>(epa::window_rows(std::atof(load), num_max_tokens_per_rank, num_active_topk));
++        int num_epa_ring_tokens = 0;
++        for (const auto& block_m: layout::kCandidateBlockM) {
++            const auto num_pool_blocks = ceil_div(num_routed, block_m) + num_experts_per_rank;
++            num_epa_ring_tokens = std::max(num_epa_ring_tokens,
++                sched::get_num_max_live_pool_blocks(num_pool_blocks, num_sms, hidden, intermediate_hidden) * block_m);
++        }
++        epa::Window ring;
++        ring.max_rows = num_ring_tokens;
++        ring.shared = std::min<int64_t>(ring.max_rows, math::align(num_epa_ring_tokens, layout::kLCMCandidateBlockM));
++        num_ring_tokens = static_cast<int>(ring.shared);
++    }
++
+     // Parse MMA type
+     const auto with_sf = is_mma_with_sf(mma_kind);
+ 

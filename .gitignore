@@ -5,3 +5,6 @@ __pycache__/
 *.so
 .vscode/
 .idea/
+
+# local clone of sgl-project/DeepGEMM with the EPA patch applied; the patch is in sgl-DeepGEMM-epa-patch/
+epa/integrations/deepgemm/sgl-DeepGEMM-epa/

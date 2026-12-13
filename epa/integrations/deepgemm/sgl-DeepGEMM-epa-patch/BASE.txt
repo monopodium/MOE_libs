@@ -1,0 +1,2 @@
+base: https://github.com/sgl-project/DeepGEMM.git @ ec226bcf400c11d62755137b916fae9ee359c684
+plus symlink deep_gemm/include/epa -> ../../../../../include/epa (MOE_libs/epa/include/epa)
