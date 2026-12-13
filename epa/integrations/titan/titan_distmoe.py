@@ -16,6 +16,8 @@ Settings (environment):
   TT_MAXDOC     documents per microbatch bound (CUDA graphs need one; default 32 with TT_GRAPH=1,
                 as torchtitan's 671B Dist-MoE recipe, else unbounded)
   TT_PROF=1     per-step GPU time by phase (eager, DistMOE only; PROF lines, see _phase_timer)
+  TT_LPROF=1    per-layer attention / FFN time, forward and backward (eager; LPROF lines, see _layer_timer)
+  TT_KPROF=F    GPU kernels (name, start, duration) of steps 16-18 (CUDA graphs included), rank 0 -> JSON file F
   TT_ALLOC=1    print PyTorch allocator retries per step (ALLOC lines)
   TT_DIAG=1     count the MoE layer calls that recompute in backward (eager only), printed at exit
   TT_SLOTF      baseline's activation_slot_capacity_factor (default 1.0; 0: minimum slot, every layer recomputes)
@@ -245,7 +247,131 @@ def _phase_timer():
     Trainer.train_step = train_step
 
 
+def _layer_timer():
+    """GPU time of each transformer layer's attention and FFN (dense MLP or MoE), forward and backward
+    (eager only), from CUDA events. Forward: events around the module call. Backward: a gradient hook on
+    the module's output (its backward starts when that gradient is complete) and one on its input (ends
+    when that gradient is complete). A call inside backward is activation-checkpointing recompute.
+    Rank 0 prints per step 'LPROF step=<s> total=<ms> <json>', json = per layer [is_moe, fwd_attn, fwd_ffn,
+    bwd_attn, bwd_ffn, rec_attn, rec_ffn] in ms, layers in forward order."""
+    import json
+    import threading
+    import torch
+    from torchtitan.trainer import Trainer
+    from torchtitan.models.deepseek_v3.model import DeepSeekV3TransformerBlock
+    from torchtitan.models.common.moe import MoE
+    rank = int(os.environ['LOCAL_RANK'])
+    tl = threading.local()
+    ids, moe = {}, {}
+    rec = []                              # (layer, key, start event, end event)
+    pending = {}                          # (layer, part) -> backward start event
+
+    def ev():
+        e = torch.cuda.Event(enable_timing=True)
+        e.record()
+        return e
+
+    def in_bwd():
+        return torch._C._current_graph_task_id() != -1
+
+    def wrap_part(mod, part):
+        """Wrap this module instance's forward (torchtitan's sharded Modules replace forward with an
+        instance attribute, so a class-level patch would be bypassed)."""
+        orig = mod.forward
+
+        def forward(x, *a, **k):
+            layer = getattr(tl, 'layer', None)
+            if layer is None:
+                return orig(x, *a, **k)
+            if in_bwd():
+                s = ev(); out = orig(x, *a, **k); rec.append((layer, 'rec_' + part, s, ev()))
+                return out
+            s = ev(); out = orig(x, *a, **k); rec.append((layer, 'fwd_' + part, s, ev()))
+            if torch.is_tensor(out) and out.requires_grad and torch.is_tensor(x) and x.requires_grad:
+                def start(g, layer=layer):
+                    pending[(layer, part)] = ev()
+                def end(g, layer=layer):
+                    s0 = pending.pop((layer, part), None)
+                    if s0 is not None:
+                        rec.append((layer, 'bwd_' + part, s0, ev()))
+                out.register_hook(start)
+                x.register_hook(end)
+            return out
+        forward._lprof = True
+        mod.forward = forward
+
+    blk = DeepSeekV3TransformerBlock.forward
+
+    def block_forward(self, *a, **k):
+        if id(self) not in ids:
+            ids[id(self)] = len(ids)
+            moe[ids[id(self)]] = isinstance(self.feed_forward, MoE)
+        for mod, part in ((self.attention, 'attn'), (self.feed_forward, 'ffn')):
+            if not getattr(mod.forward, '_lprof', False):   # sharding may replace forward after a first call
+                wrap_part(mod, part)
+        prev, tl.layer = getattr(tl, 'layer', None), ids[id(self)]
+        try:
+            return blk(self, *a, **k)
+        finally:
+            tl.layer = prev
+    DeepSeekV3TransformerBlock.forward = block_forward
+
+    train = Trainer.train_step
+    step = dict(n=0)
+    keys = ['fwd_attn', 'fwd_ffn', 'bwd_attn', 'bwd_ffn', 'rec_attn', 'rec_ffn']
+
+    def train_step(self, *a, **k):
+        rec.clear(); pending.clear()
+        s = ev()
+        out = train(self, *a, **k)
+        e = ev()
+        torch.cuda.synchronize()
+        step['n'] += 1
+        per = {i: dict.fromkeys(keys, 0.0) for i in range(len(ids))}
+        for layer, key, a0, a1 in rec:
+            per[layer][key] += a0.elapsed_time(a1)
+        if rank == 0:
+            rows = [[int(moe[i])] + [round(per[i][kk], 3) for kk in keys] for i in range(len(ids))]
+            print(f"LPROF step={step['n']} total={s.elapsed_time(e):.2f} {json.dumps(rows)}", flush=True)
+        return out
+    Trainer.train_step = train_step
+
+
+def _kernel_profile(path):
+    """GPU kernels of 3 training steps (steps 16-18 by default; CUDA graphs included: the profiler records
+    the kernels of each graph replay), one profiler session per step. Rank 0 writes {"steps": [[[name,
+    start_us, dur_us], ...] per step]} to `path`, kernels in start order, so a step can be split into
+    forward, backward and optimizer by position (see results/kprof_classify.py)."""
+    import json
+    import torch
+    from torch.profiler import ProfilerActivity, profile
+    from torchtitan.trainer import Trainer
+    rank = int(os.environ['LOCAL_RANK'])
+    first, n = int(os.environ.get('TT_KPROF_STEP', '16')), 3
+    orig = Trainer.train_step
+    st = dict(step=0, steps=[])
+
+    def train_step(self, *a, **k):
+        st['step'] += 1
+        if not first <= st['step'] < first + n:
+            return orig(self, *a, **k)
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as p:
+            out = orig(self, *a, **k)
+            torch.cuda.synchronize()
+        ev = [(e.name[:160], e.time_range.start, e.time_range.elapsed_us()) for e in p.events()
+              if e.device_type == torch.autograd.DeviceType.CUDA]
+        st['steps'].append(sorted(ev, key=lambda x: x[1]))
+        if st['step'] == first + n - 1 and rank == 0:
+            with open(path, 'w') as f:
+                json.dump(dict(steps=st['steps']), f)
+        return out
+    Trainer.train_step = train_step
+
+
 _torch_compat()
+if 'LOCAL_RANK' in os.environ and __name__ == '__main__' and os.environ.get('TT_KPROF'):
+    _kernel_profile(os.environ['TT_KPROF'])
 if 'LOCAL_RANK' in os.environ and __name__ == '__main__':
     _device_memory_sampler()
     if os.environ.get('TT_ALLOC') == '1':
@@ -256,6 +382,8 @@ if _PKG == 'epa':
     _install_epa()
 if 'LOCAL_RANK' in os.environ and __name__ == '__main__' and _PKG != 'native' and os.environ.get('TT_PROF') == '1':
     _phase_timer()
+if 'LOCAL_RANK' in os.environ and __name__ == '__main__' and os.environ.get('TT_LPROF') == '1':
+    _layer_timer()
 
 
 def _remat(policy):

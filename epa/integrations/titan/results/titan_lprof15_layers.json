@@ -1,0 +1,115 @@
+{
+ "note": "eager, TT_LPROF, steps 5-12 mean, rank 0; ms per step summed over layers of each type; bwd_* includes recompute done inside the backward (MoE recompute in bwd_ffn); rec_* = AC recompute of the module forward",
+ "runs": {
+  "base8_slot8.625_full": {
+   "step_ms": 746.7,
+   "steps": 8,
+   "dense": {
+    "layers": 3,
+    "fwd_attn": 6.5,
+    "fwd_ffn": 6.2,
+    "bwd_attn": 13.8,
+    "bwd_ffn": 11.9,
+    "rec_attn": 7.2,
+    "rec_ffn": 6.6
+   },
+   "moe": {
+    "layers": 12,
+    "fwd_attn": 25.6,
+    "fwd_ffn": 86.6,
+    "bwd_attn": 54.9,
+    "bwd_ffn": 96.9,
+    "rec_attn": 26.3,
+    "rec_ffn": 4.5
+   }
+  },
+  "epasmall_none": {
+   "step_ms": 702.7,
+   "steps": 8,
+   "dense": {
+    "layers": 3,
+    "fwd_attn": 6.3,
+    "fwd_ffn": 6.0,
+    "bwd_attn": 14.3,
+    "bwd_ffn": 14.4,
+    "rec_attn": 0.0,
+    "rec_ffn": 0.0
+   },
+   "moe": {
+    "layers": 12,
+    "fwd_attn": 25.2,
+    "fwd_ffn": 71.9,
+    "bwd_attn": 55.3,
+    "bwd_ffn": 110.1,
+    "rec_attn": 0.0,
+    "rec_ffn": 0.0
+   }
+  },
+  "epapool6.125_none": {
+   "step_ms": 688.9,
+   "steps": 8,
+   "dense": {
+    "layers": 3,
+    "fwd_attn": 6.1,
+    "fwd_ffn": 6.2,
+    "bwd_attn": 14.0,
+    "bwd_ffn": 14.2,
+    "rec_attn": 0.0,
+    "rec_ffn": 0.0
+   },
+   "moe": {
+    "layers": 12,
+    "fwd_attn": 25.0,
+    "fwd_ffn": 66.0,
+    "bwd_attn": 54.8,
+    "bwd_ffn": 106.4,
+    "rec_attn": 0.0,
+    "rec_ffn": 0.0
+   }
+  },
+  "epapool6.125_full": {
+   "step_ms": 787.8,
+   "steps": 8,
+   "dense": {
+    "layers": 3,
+    "fwd_attn": 6.9,
+    "fwd_ffn": 6.1,
+    "bwd_attn": 13.7,
+    "bwd_ffn": 12.4,
+    "rec_attn": 7.0,
+    "rec_ffn": 7.0
+   },
+   "moe": {
+    "layers": 12,
+    "fwd_attn": 26.0,
+    "fwd_ffn": 91.4,
+    "bwd_attn": 54.0,
+    "bwd_ffn": 136.1,
+    "rec_attn": 26.9,
+    "rec_ffn": 4.8
+   }
+  },
+  "epapool21_full": {
+   "step_ms": 759.9,
+   "steps": 8,
+   "dense": {
+    "layers": 3,
+    "fwd_attn": 6.5,
+    "fwd_ffn": 6.1,
+    "bwd_attn": 13.6,
+    "bwd_ffn": 11.9,
+    "rec_attn": 7.0,
+    "rec_ffn": 6.8
+   },
+   "moe": {
+    "layers": 12,
+    "fwd_attn": 25.5,
+    "fwd_ffn": 84.0,
+    "bwd_attn": 53.7,
+    "bwd_ffn": 107.9,
+    "rec_attn": 25.8,
+    "rec_ffn": 4.3
+   }
+  }
+ }
+}

@@ -1,0 +1,5 @@
+{"file": "results/kprof_L15_base8_slot8.625.json", "routed": 125.66, "attention": 35.19, "comm": 137.5, "optimizer": 173.19, "fsdp_copy": 120.91, "dense": 108.84, "other": 59.01, "total": 760.3}
+{"file": "results/kprof_L15_epapool6.125.json", "routed": 132.2, "attention": 30.92, "comm": 140.22, "optimizer": 173.08, "fsdp_copy": 112.74, "dense": 86.67, "other": 56.37, "total": 732.2}
+{"file": "results/kprof_L15_epasmall.json", "routed": 137.75, "attention": 31.29, "comm": 150.82, "optimizer": 174.23, "fsdp_copy": 113.54, "dense": 87.08, "other": 56.41, "total": 751.12}
+{"file": "results/kprof_L15_epasmall_full.json", "routed": 139.85, "attention": 35.47, "comm": 126.35, "optimizer": 173.52, "fsdp_copy": 121.24, "dense": 109.15, "other": 61.07, "total": 766.64}
+{"file": "results/kprof_L15_epapool6.125_full.json", "routed": 133.36, "attention": 35.86, "comm": 127.47, "optimizer": 173.82, "fsdp_copy": 121.96, "dense": 109.42, "other": 59.2, "total": 761.09}

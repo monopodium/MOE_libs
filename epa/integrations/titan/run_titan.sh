@@ -27,6 +27,20 @@
 #                         not fit, its activation slot is lowered until it does. EPA's pool is then set so its
 #                         whole-GPU peak matches baseline's (G: the peak moves 1:1 with the pool). One run each of
 #                         baseline, EPA small and that EPA pool, plus eager runs counting MoE recompute
+#   run_titan.sh kprof15  L: K's three configs (baseline scratch 8 slot 8.625 GiB full AC, EPA small, EPA pool
+#                         6.125 GiB), CUDA graphs, with a kernel profile of 3 steps (TT_KPROF, results/kprof_*.json)
+#   run_titan.sh epaac15  M: EPA small and EPA pool 6.125 GiB at 15 layers with full activation checkpointing
+#                         (K ran them without), CUDA graphs, with kernel profiles, plus eager recompute counts
+#   run_titan.sh epaacbig N: EPA with full activation checkpointing and a pool raised until its whole-GPU peak
+#                         reaches baseline's in K (M at pool 6.125 peaked 14.9 GiB lower): tries 21, 20, 19 GiB
+#   run_titan.sh kprofo   O: kernel profiles in start order (forward / backward / optimizer split) of K's and M's
+#                         configs at 15 layers (N's runs record the same profile), CUDA graphs (results/kprofo_*.json)
+#   run_titan.sh lprof15  P: per-layer attention / FFN time, forward and backward (TT_LPROF=1, eager with the same
+#                         document cap) for K's, M's and N's configs at 15 layers
+#   run_titan.sh ecount   Q: E's cells at 11-14 layers again, eager with the same document cap, counting the MoE
+#                         layers that recompute (TT_DIAG=1)
+#   run_titan.sh krep     R: runs 2 and 3 of K's, M's and N's six configs at 15 layers (run 1 is K, M, N),
+#                         interleaved, CUDA graphs, no profiler
 #   run_titan.sh g15      G: 15 layers, where baseline does not fit even when every MoE layer recomputes
 #                         (E). EPA's pool is raised from 3 GiB in 0.5 GiB steps while it fits; then 3 runs
 #                         each of EPA small, EPA with the largest pool that fit, and baseline with attn and
@@ -35,10 +49,10 @@
 # (dev_peak_GiB); only the latter includes DistMOE's buffers and EPA's pool.
 # CLEAN per run (as dist_moe/run_host.sh): 60 s with no other user's GPU process before, watched every
 # 2 s, redone if one appears. Logs in /run/user/1008/titan; one JSON line per run in results/titan_<stage>.jsonl.
-H=$(cd "$(dirname "$0")" && pwd)
+H=${TT_HOME:-$(cd "$(dirname "$0")" && pwd)}   # TT_HOME: the repo dir when a snapshot copy of this script runs
 export CUDA_HOME=/home/Shuang/envs/cuda132 PATH=/home/Shuang/envs/cuda132/bin:$PATH
 export DISTMOE_EPA_ALIGN=${DISTMOE_EPA_ALIGN:-1} DISTMOE_EPA_TILE=16
-case $1 in speed|gdepth|g15|calib|prof15|g15s8) export DISTMOE_EPA_ALIGN=0 TT_GRAPH=1;; esac
+case $1 in speed|gdepth|g15|calib|prof15|g15s8|kprof15|epaac15|epaacbig|kprofo|kprofr|lprof15|ecount|krep) export DISTMOE_EPA_ALIGN=0 TT_GRAPH=1;; esac
 STAGE=$1
 LOG=/run/user/1008/titan; OUT=$H/results/titan_$STAGE.jsonl; mkdir -p $LOG $H/results
 foreign() { for p in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader | sort -u); do u=$(ps -o user= -p $p 2>/dev/null); [ -n "$u" ] && [ "$u" != "$(whoami)" ] && echo "$u $p"; done; }
@@ -161,5 +175,66 @@ g15s8)
   C="TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10"
   run K_L15_${BTAG}_count $B $C
   run K_L15_epapool${P}_count PKG=epa TT_LAYERS=15 EPA_WINDOW=1.25 EPA_POOL_GIB=$P $C ;;
+kprof15)
+  K="TT_LAYERS=15 TT_STEPS=20"
+  run L_L15_base8_slot8.625 PKG=baseline TT_AC=full TT_SCRATCH=8 TT_SLOT_GIB=8.625 $K TT_KPROF=$H/results/kprof_L15_base8_slot8.625.json
+  run L_L15_epasmall PKG=epa $EPA_SMALL $K TT_KPROF=$H/results/kprof_L15_epasmall.json
+  run L_L15_epapool6.125 PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=6.125 $K TT_KPROF=$H/results/kprof_L15_epapool6.125.json ;;
+epaac15)
+  K="TT_LAYERS=15 TT_AC=full"
+  run M_L15_epasmall_full PKG=epa $EPA_SMALL $K TT_KPROF=$H/results/kprof_L15_epasmall_full.json
+  run M_L15_epapool6.125_full PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=6.125 $K TT_KPROF=$H/results/kprof_L15_epapool6.125_full.json
+  C="TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10"
+  run M_L15_epasmall_full_count PKG=epa $EPA_SMALL $K $C
+  run M_L15_epapool6.125_full_count PKG=epa EPA_WINDOW=1.25 EPA_POOL_GIB=6.125 $K $C ;;
+epaacbig)
+  K="PKG=epa EPA_WINDOW=1.25 TT_LAYERS=15 TT_AC=full"
+  for P in 21 20 19; do
+    run N_L15_epapool${P}_full $K EPA_POOL_GIB=$P TT_KPROF=$H/results/kprofo_L15_epapool${P}_full.json && break
+  done
+  run N_L15_epapool${P}_full_count $K EPA_POOL_GIB=$P TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10 ;;
+kprofo)
+  R=$H/results/kprofo_L15
+  E="PKG=epa EPA_WINDOW=1.25 TT_LAYERS=15"
+  run O_L15_base8_slot8.625_full PKG=baseline TT_LAYERS=15 TT_AC=full TT_SCRATCH=8 TT_SLOT_GIB=8.625 TT_KPROF=${R}_base8_slot8.625_full.json
+  run O_L15_epasmall_none $E EPA_POOL_GIB=3 TT_KPROF=${R}_epasmall_none.json
+  run O_L15_epapool6.125_none $E EPA_POOL_GIB=6.125 TT_KPROF=${R}_epapool6.125_none.json
+  run O_L15_epasmall_full $E EPA_POOL_GIB=3 TT_AC=full TT_KPROF=${R}_epasmall_full.json
+  run O_L15_epapool6.125_full $E EPA_POOL_GIB=6.125 TT_AC=full TT_KPROF=${R}_epapool6.125_full.json ;;
+kprofr)
+  # 2026-12-08: O's kernel profile again for K's baseline and EPA pool 6.125 GiB (no checkpointing), 3 runs each,
+  # CUDA graphs: per-phase GPU kernel time of the real config, to check that forward compute is the same
+  # (P's eager CUDA-event intervals include communication waits)
+  R=$H/results/kprofr_L15
+  for r in 1 2 3; do
+    run Or_L15_base8_slot8.625_full_r$r PKG=baseline TT_LAYERS=15 TT_AC=full TT_SCRATCH=8 TT_SLOT_GIB=8.625 TT_KPROF=${R}_base8_slot8.625_full_r$r.json
+    run Or_L15_epapool6.125_none_r$r PKG=epa EPA_WINDOW=1.25 TT_LAYERS=15 EPA_POOL_GIB=6.125 TT_KPROF=${R}_epapool6.125_none_r$r.json
+  done ;;
+lprof15)
+  L="TT_LAYERS=15 TT_GRAPH=0 TT_MAXDOC=32 TT_LPROF=1 TT_STEPS=12"
+  E="PKG=epa EPA_WINDOW=1.25"
+  run P_L15_base8_slot8.625_full PKG=baseline TT_AC=full TT_SCRATCH=8 TT_SLOT_GIB=8.625 $L
+  run P_L15_epasmall_none $E EPA_POOL_GIB=3 $L
+  run P_L15_epapool6.125_none $E EPA_POOL_GIB=6.125 $L
+  run P_L15_epapool6.125_full $E EPA_POOL_GIB=6.125 TT_AC=full $L
+  P=$(python3 -c "import json; r=[json.loads(l) for l in open('$H/results/titan_epaacbig.jsonl')]; ok=[x['tag'] for x in r if not x['failed'] and not x['tag'].endswith('_count')]; print(ok[-1].split('epapool')[1].split('_')[0] if ok else '')" 2>/dev/null)
+  [ -n "$P" ] && run P_L15_epapool${P}_full $E EPA_POOL_GIB=$P TT_AC=full $L ;;
+ecount)
+  for L in 11 12 13 14; do
+    C="TT_LAYERS=$L TT_GRAPH=0 TT_MAXDOC=32 TT_DIAG=1 TT_STEPS=10"
+    run Q_baseline_L${L}_count PKG=baseline $C
+    run Q_basemin_L${L}_count PKG=baseline TT_SLOTF=0 $C
+    run Q_epasmall_L${L}_count PKG=epa $EPA_SMALL $C
+  done ;;
+krep)
+  E="PKG=epa EPA_WINDOW=1.25 TT_LAYERS=15"
+  for r in 2 3; do
+    run R_L15_base8_slot8.625_full_r$r PKG=baseline TT_LAYERS=15 TT_AC=full TT_SCRATCH=8 TT_SLOT_GIB=8.625
+    run R_L15_epasmall_none_r$r $E EPA_POOL_GIB=3
+    run R_L15_epapool6.125_none_r$r $E EPA_POOL_GIB=6.125
+    run R_L15_epasmall_full_r$r $E EPA_POOL_GIB=3 TT_AC=full
+    run R_L15_epapool6.125_full_r$r $E EPA_POOL_GIB=6.125 TT_AC=full
+    run R_L15_epapool21_full_r$r $E EPA_POOL_GIB=21 TT_AC=full
+  done ;;
 esac
 echo "TITAN $STAGE DONE"
